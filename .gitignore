@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+
+# Local viewer settings (copy config.example.yaml to config.yaml)
+config.yaml
+config.yaml.tmp

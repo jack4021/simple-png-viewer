@@ -1,0 +1,177 @@
+# img-viewer
+
+A small, single-file PNG viewer for Windows, macOS, and Linux, built with
+[Tkinter](https://docs.python.org/3/library/tkinter.html) and
+[Pillow](https://python-pillow.org/). Point it at a `.png` file, a list of
+PNG files, or a folder of PNGs and browse them with the arrow keys.
+
+## Features
+
+- Open a PNG file directly to show only that file, pass several PNG files to
+  browse them in the given order, or open a folder and start at its first PNG.
+- When a folder or multiple files are open, step through the listed PNGs with
+  `Left` / `Right` (wraps at the ends).
+- Sort the current list from the **Sort** menu by name, date created/changed,
+  date modified, or file size, and optionally reverse the order. Creation time
+  is used where the filesystem exposes it through Python; elsewhere (notably
+  Linux), the created/changed sort uses the file's metadata-change time. Name
+  order is the tie-breaker for every sort mode. Your sort menu choices are
+  remembered in `config.yaml` the next time the viewer starts.
+- Play a slideshow in the current sort order (including reversed order) from
+  the **Slideshow** menu or with `Space`. Each image is shown for the selected
+  speed (1, 2, 3, 5, 10, 20, 30, or 60 seconds) before advancing, and the
+  slideshow wraps from the last image back to the first. Turn on
+  **Slideshow > Shuffle** (or set `slideshow.shuffle: true` in `config.yaml`)
+  to play all images in a fresh random order each pass instead of the sort
+  order. Use `Left` / `Right` while playing to jump to another image; the
+  slideshow continues from there.
+  The chosen speed and shuffle setting are remembered in `config.yaml`. Pass
+  `-s` / `--slideshow` on the command line to start playing as soon as the
+  viewer opens.
+- Toggle a metadata panel from the **View** menu or with `M`. When visible,
+  it fills the left third of the window and the image is scaled and centered
+  in the right two thirds; when hidden, the image uses the full window. The
+  panel shows the current file name, pixel dimensions, image mode, file size,
+  and modification date, plus embedded metadata when present: PNG text chunks
+  (`tEXt`, `zTXt`, `iTXt`), EXIF tags, DPI, gamma, sRGB intent, and ICC
+  profile size. Long metadata is trimmed with a `+N more embedded fields` note
+  so the panel stays on screen. The toggle choice is remembered in
+  `config.yaml`.
+- Switch to full-screen mode with `F11` or **View > Full screen** (the menu
+  bar is hidden while full screen). In full screen, the mouse cursor hides after
+  two seconds without movement and reappears when the mouse moves. `Esc` leaves
+  full screen and returns to the window at its previous size and position; `F11`
+  toggles it as well. When not in full screen, `Esc` closes the viewer as before.
+- Images are scaled to fit the window and re-rendered as you resize it.
+- Handles transparent PNGs, 16-bit grayscale PNGs, and EXIF orientation.
+- A corrupt or unreadable PNG shows an error message in the window instead of
+  closing the viewer.
+
+## Requirements
+
+- Python 3.9 or newer
+- Pillow
+- PyYAML
+
+Tkinter ships with most Python installers. On some Linux distributions you may
+need to install it separately (for example, `sudo apt install python3-tk`).
+
+## Setup
+
+```sh
+pip install pillow pyyaml
+```
+
+## Tests
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+## Usage
+
+```sh
+python viewer.py "C:\path\to\image.png"
+python viewer.py "C:\path\to\one.png" "C:\path\to\two.png"
+python viewer.py "C:\path\to\folder"
+python viewer.py --slideshow "C:\path\to\folder"
+```
+
+Options:
+
+- `-s`, `--slideshow` — start with the slideshow already playing, using the
+  saved speed from `config.yaml`. `Space` still pauses and resumes it.
+
+`path` may be:
+
+- A PNG file — opens only that file; other PNGs in its folder are not shown.
+- Several PNG files — opens them in the given order and lets you browse the
+  list. Every path must be a PNG file. The **Sort** menu starts with no order
+  selected until you choose a sort option or **Reverse order**.
+- A folder (only when given as the single `path`) — opens its first PNG in the
+  configured sort order (ascending name order by default) and lets you browse
+  every PNG in that folder.
+
+If no `path` is given, the viewer opens the folder configured as
+`default_folder` in `config.yaml`. That value must be an absolute path.
+
+Only files directly inside the folder are listed; subfolders are ignored, and
+the list only includes files with a `.png` extension (case-insensitive).
+
+## Controls
+
+| Input              | Action                                                     |
+| ------------------ | ---------------------------------------------------------- |
+| `Left`             | Previous PNG (wraps around)                                |
+| `Right`            | Next PNG (wraps around)                                    |
+| `Space`            | Start or pause the slideshow                               |
+| `M`                | Show or hide the metadata panel                            |
+| **File** menu      | Quit the viewer                                            |
+| **Sort** menu      | Change sort order or reverse the list                      |
+| `F11`              | Toggle full-screen mode (also under **View > Full screen**) |
+| **View** menu      | Turn the metadata panel or full-screen mode on or off      |
+| **Slideshow** menu | Start/pause the slideshow, toggle **Shuffle**, and pick a speed under **Speed** |
+| `Esc`              | Leave full-screen mode, or close the viewer if windowed    |
+| `Q`                | Quit the viewer                                            |
+
+The window title shows the current file name and its position in the folder.
+
+## Configuration
+
+Settings live in `config.yaml` next to `viewer.py`. Changing an option in the
+viewer (such as the sort order, **Reverse order**, **Show metadata**, the
+slideshow **Speed**, or **Shuffle**) updates that file, and the saved choices
+are used on the next start. If the file is missing, the defaults are used.
+
+`config.yaml` is ignored by git. To start from an example, copy the committed
+template:
+
+```sh
+cp config.example.yaml config.yaml   # macOS / Linux
+copy config.example.yaml config.yaml # Windows
+```
+
+The example documents the available keys:
+
+```yaml
+default_folder: ""  # absolute folder path used when no path argument is given
+
+sort:
+  by: name      # name, created, modified, or size
+  reverse: false
+
+view:
+  metadata: false  # true shows the metadata panel on startup
+
+slideshow:
+  interval: 3  # positive seconds (maximum 86400); menu presets: 1, 2, 3, 5, 10, 20, 30, 60
+  shuffle: false  # true plays the slideshow in random order
+```
+
+Unknown keys are preserved when the viewer saves its menu options, so future
+settings can be added to the same file.
+
+## Files
+
+- `viewer.py` — the entire application (argument parsing, folder listing,
+  sorting, image loading, configuration, and the Tkinter interface).
+- `config.example.yaml` — example configuration template to copy to
+  `config.yaml`.
+- `config.yaml` — your local settings (created when you change a menu option;
+  not committed).
+- `tests/` — headless unit and regression tests for configuration, file
+  collection, sorting, image loading, metadata, and viewer state.
+- `LICENSE` — the MIT License.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+
+## Limitations
+
+- PNG files only; other image formats are rejected.
+- One folder at a time, with no recursive browsing.
+- Images are scaled down or up to fit the window; there is no pan/zoom.
+- The folder listing is captured at startup, so adding, removing, or renaming
+  files requires restarting the viewer. Edits to an already listed PNG are
+  loaded the next time it is shown.

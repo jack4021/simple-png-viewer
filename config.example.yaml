@@ -1,0 +1,28 @@
+# Example settings for img-viewer.
+#
+# Copy this file to config.yaml next to viewer.py to change the defaults.
+# config.yaml is ignored by git, so your own choices stay local. Menu changes
+# made in the viewer are saved back to config.yaml automatically.
+
+# Absolute path of the folder opened when no path is given on the command line.
+# Must be an absolute path; leave empty to require a path argument.
+default_folder: ""
+
+sort:
+  # Folder order: name, created, modified, or size. "created" uses creation
+  # time where available, otherwise the file's metadata-change time.
+  by: name
+  # Set to true to reverse the chosen order.
+  reverse: false
+
+view:
+  # Set to true to show the metadata panel on startup.
+  metadata: false
+
+slideshow:
+  # Seconds each image stays on screen before advancing. The Slideshow > Speed
+  # menu offers 1, 2, 3, 5, 10, 20, 30, and 60 seconds; other positive values
+  # up to 86400 seconds (one day) also work.
+  interval: 3
+  # Set to true to play images in random order instead of the sort order.
+  shuffle: false
