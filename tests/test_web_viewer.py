@@ -14,6 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from PIL import Image, PngImagePlugin
+
 from viewer import (
     default_config,
     load_config,
@@ -35,6 +37,7 @@ from web_viewer import (
     generate_web_pin,
     load_saved_port,
     login_page,
+    read_character_name,
     save_saved_port,
 )
 
@@ -169,7 +172,14 @@ class AuthenticationTests(ServerTestCase):
         auth = {"Cookie": cookie}
         status, _headers, body = self.request("GET", "/api/manifest", headers=auth)
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"count": 2, "names": ["zeta.png", "alpha.png"]})
+        self.assertEqual(
+            json.loads(body),
+            {
+                "count": 2,
+                "names": ["zeta.png", "alpha.png"],
+                "characters": [None, None],
+            },
+        )
 
         status, headers, body = self.request("GET", "/image/1", headers=auth)
         self.assertEqual(status, 200)
@@ -396,6 +406,91 @@ class AuthenticationTests(ServerTestCase):
         self.assertTrue(response.startswith(b"HTTP/1.1 200"))
         self.assertIn(b"Content-Length: 111", response)
         self.assertTrue(response.endswith(b"png-bytes-0"))
+
+
+class CharacterNameTests(ServerTestCase):
+    def _write_png(self, path: Path, chunk: tuple[str, str, str] | None = None) -> Path:
+        """Write a small PNG, optionally with one text chunk (kind, key, value)."""
+        image = Image.new("RGB", (4, 4), (10, 20, 30))
+        if chunk is None:
+            image.save(path)
+            return path
+        kind, key, value = chunk
+        info = PngImagePlugin.PngInfo()
+        if kind == "itxt":
+            info.add_itxt(key, value)
+        elif kind == "ztxt":
+            info.add_text(key, value, zip=True)
+        else:
+            info.add_text(key, value)
+        image.save(path, pnginfo=info)
+        return path
+
+    def test_manifest_reports_names_and_nulls(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        folder = Path(directory.name)
+        named = self._write_png(folder / "alpha.png", ("itxt", "character", "Augustina"))
+        unnamed = self._write_png(folder / "beta.png")
+        broken = folder / "gamma.png"
+        broken.write_bytes(b"not a png at all")
+        self.start_server([named.resolve(), unnamed.resolve(), broken.resolve()])
+        _status, _headers, cookie = self.login()
+
+        status, _headers, body = self.request(
+            "GET", "/api/manifest", headers={"Cookie": cookie}
+        )
+
+        self.assertEqual(status, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["names"], ["alpha.png", "beta.png", "gamma.png"])
+        self.assertEqual(manifest["characters"], ["Augustina", None, None])
+
+    def test_read_character_name_handles_chunk_variants(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        folder = Path(directory.name)
+        cases = {
+            "text.png": ("text", "character", "Tessa"),
+            "itxt.png": ("itxt", "character", "Zo\u00eb"),
+            "ztxt.png": ("ztxt", "character", "Mina"),
+            "upper.png": ("text", "Character", "Nora"),
+        }
+        paths = {name: self._write_png(folder / name, spec) for name, spec in cases.items()}
+        blank = self._write_png(folder / "blank.png", ("text", "character", "   "))
+        other_key = self._write_png(folder / "other.png", ("text", "name", "Not the key"))
+        truncated = folder / "truncated.png"
+        truncated.write_bytes(paths["text.png"].read_bytes()[:40])
+
+        self.assertEqual(read_character_name(paths["text.png"]), "Tessa")
+        self.assertEqual(read_character_name(paths["itxt.png"]), "Zo\u00eb")
+        self.assertEqual(read_character_name(paths["ztxt.png"]), "Mina")
+        self.assertEqual(read_character_name(paths["upper.png"]), "Nora")
+        self.assertIsNone(read_character_name(blank))
+        self.assertIsNone(read_character_name(other_key))
+        self.assertIsNone(read_character_name(truncated))
+        self.assertIsNone(read_character_name(folder / "missing.png"))
+
+    def test_oversized_or_multiline_names_are_normalised_or_dropped(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        folder = Path(directory.name)
+        multiline = self._write_png(folder / "multi.png", ("text", "character", "  Ana\n Maria  "))
+        too_long = self._write_png(folder / "long.png", ("text", "character", "x" * 81))
+
+        self.assertEqual(read_character_name(multiline), "Ana Maria")
+        self.assertIsNone(read_character_name(too_long))
+
+    def test_viewer_page_has_name_badge(self) -> None:
+        self.start_server()
+        _status, _headers, cookie = self.login()
+
+        status, _headers, body = self.request("GET", "/", headers={"Cookie": cookie})
+
+        self.assertEqual(status, 200)
+        self.assertIn(b'id="nameBadge"', body)
+        self.assertIn(b"function updateNameBadge()", body)
+        self.assertIn(b"function placeNameBadge()", body)
 
 
 class RequestValidationTests(ServerTestCase):

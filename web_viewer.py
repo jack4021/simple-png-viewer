@@ -32,6 +32,7 @@ import threading
 import time
 import urllib.parse
 import webbrowser
+import zlib
 from dataclasses import dataclass
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
@@ -238,6 +239,100 @@ def ensure_web_pin(
 
 
 # ---------------------------------------------------------------------------
+# Display names from PNG text chunks
+
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+PNG_TEXT_CHUNK_TYPES = (b"tEXt", b"zTXt", b"iTXt")
+MAX_PNG_TEXT_CHUNK_BYTES = 1 << 20
+CHARACTER_CHUNK_KEY = "character"
+MAX_CHARACTER_NAME_CHARS = 80
+
+
+def _decode_png_text_chunk(chunk_type: bytes, data: bytes, key: str) -> str | None:
+    """Return the text of a tEXt/zTXt/iTXt chunk when its keyword is key."""
+    keyword, separator, rest = data.partition(b"\x00")
+    if not separator:
+        return None
+    if keyword.decode("latin-1", "replace").strip().casefold() != key:
+        return None
+    if chunk_type == b"tEXt":
+        return rest.decode("latin-1", "replace")
+    if chunk_type == b"zTXt":
+        if rest[:1] != b"\x00":
+            return None
+        try:
+            return zlib.decompress(rest[1:]).decode("latin-1", "replace")
+        except zlib.error:
+            return None
+    # iTXt: compression flag, compression method, language tag and translated
+    # keyword (both NUL-terminated), then the UTF-8 text.
+    if len(rest) < 2:
+        return None
+    compressed, method = rest[0], rest[1]
+    _language, _, rest = rest[2:].partition(b"\x00")
+    _translated, separator, text = rest.partition(b"\x00")
+    if not separator:
+        return None
+    if compressed:
+        if method != 0:
+            return None
+        try:
+            text = zlib.decompress(text)
+        except zlib.error:
+            return None
+    return text.decode("utf-8", "replace")
+
+
+def read_png_text_chunk(path: Path, key: str) -> str | None:
+    """Return the value of a named PNG text chunk, or None when it is absent.
+
+    Only the chunk headers are read, so this is cheap for large images. Any
+    unexpected file (not a PNG, truncated, bad chunk) counts as "no value" so
+    one odd file cannot break the image list.
+    """
+    wanted = key.strip().casefold()
+    try:
+        with path.open("rb") as handle:
+            if handle.read(8) != PNG_SIGNATURE:
+                return None
+            while True:
+                header = handle.read(8)
+                if len(header) < 8:
+                    return None
+                length = int.from_bytes(header[:4], "big")
+                chunk_type = header[4:8]
+                if chunk_type == b"IEND":
+                    return None
+                if chunk_type in PNG_TEXT_CHUNK_TYPES:
+                    if length > MAX_PNG_TEXT_CHUNK_BYTES:
+                        return None
+                    data = handle.read(length)
+                    value = _decode_png_text_chunk(chunk_type, data, wanted)
+                    if value is not None:
+                        return value
+                else:
+                    handle.seek(length, os.SEEK_CUR)
+                handle.seek(4, os.SEEK_CUR)  # CRC
+    except OSError:
+        return None
+
+
+def read_character_name(path: Path) -> str | None:
+    """Return the display name stored in a PNG's 'character' chunk, if any.
+
+    Missing, empty, oversized or non-text values return None so callers can
+    treat the name as optional.
+    """
+    value = read_png_text_chunk(path, CHARACTER_CHUNK_KEY)
+    if value is None:
+        return None
+    value = " ".join(value.split())
+    if not value or len(value) > MAX_CHARACTER_NAME_CHARS:
+        return None
+    return value
+
+
+# ---------------------------------------------------------------------------
 # Login state
 
 
@@ -270,6 +365,7 @@ class ViewerApp:
             {
                 "count": len(self.paths),
                 "names": [path.name for path in self.paths],
+                "characters": [read_character_name(path) for path in self.paths],
             },
             ensure_ascii=True,
         ).encode("utf-8")
@@ -501,6 +597,15 @@ VIEWER_PAGE = textwrap.dedent(
       background: rgba(24, 24, 24, .92); color: var(--fg); font-size: .98rem;
       line-height: 1.45; text-align: center; overflow-wrap: anywhere; pointer-events: none;
     }
+    .name-badge {
+      position: absolute; z-index: 1; left: 0; top: 0;
+      max-width: calc(100% - .75rem); padding: .3rem .7rem;
+      border: 1px solid rgba(255, 255, 255, .14); border-radius: 999px;
+      background: rgba(18, 18, 18, .72); color: #f4f4f4;
+      font-size: .85rem; font-weight: 600; line-height: 1.25; letter-spacing: .01em;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      pointer-events: none; backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+    }
     .nav {
       position: absolute; top: 50%; transform: translateY(-50%); z-index: 2;
       display: grid; place-items: center; width: 3rem; height: 3rem; padding: 0;
@@ -565,6 +670,7 @@ VIEWER_PAGE = textwrap.dedent(
         <div class="frame">
           <img id="image" alt="" draggable="false">
         </div>
+        <div class="name-badge" id="nameBadge" hidden></div>
         <div class="spinner" id="spinner" aria-hidden="true"></div>
         <div class="message" id="message" role="status" hidden>Loading&hellip;</div>
         <button class="nav nav-prev" id="prev" type="button" aria-label="Previous image" title="Previous image (Left arrow)" disabled>
@@ -587,9 +693,11 @@ VIEWER_PAGE = textwrap.dedent(
       const nextButton = document.getElementById('next');
       const positionInput = document.getElementById('position');
       const totalLabel = document.getElementById('total');
+      const badge = document.getElementById('nameBadge');
 
       let count = 0;
       let names = [];
+      let characters = [];
       let current = 0;
       let loadToken = 0;
       let drag = null;
@@ -611,6 +719,7 @@ VIEWER_PAGE = textwrap.dedent(
           stage.classList.remove('is-zoomed');
           stage.scrollLeft = 0;
           stage.scrollTop = zoomRestoreScroll;
+          placeNameBadge();
           return;
         }
         const rect = img.getBoundingClientRect();
@@ -626,6 +735,7 @@ VIEWER_PAGE = textwrap.dedent(
         const contentY = zoomed.top - stageRect.top + stage.scrollTop;
         stage.scrollLeft = contentX + fx * zoomed.width - (clientX - stageRect.left);
         stage.scrollTop = contentY + fy * zoomed.height - (clientY - stageRect.top);
+        placeNameBadge();
       }
 
       function mod(value, modulus) {
@@ -644,6 +754,49 @@ VIEWER_PAGE = textwrap.dedent(
       function hideMessage() {
         message.hidden = true;
         message.textContent = '';
+      }
+
+      // Optional display name from the image's PNG 'character' text chunk.
+      // Anything other than a non-empty string is treated as "no name".
+      function characterName(index) {
+        const value = characters[index];
+        if (typeof value !== 'string') return null;
+        const name = value.trim();
+        return name === '' ? null : name;
+      }
+
+      function updateNameBadge() {
+        const name = characterName(current);
+        if (name === null) {
+          badge.hidden = true;
+          badge.textContent = '';
+          return;
+        }
+        badge.textContent = name;
+        badge.hidden = false;
+        placeNameBadge();
+      }
+
+      function placeNameBadge() {
+        if (badge.hidden) return;
+        const rect = img.getBoundingClientRect();
+        const stageRect = stage.getBoundingClientRect();
+        let left = rect.left;
+        let top = rect.top;
+        let width = rect.width;
+        const nw = img.naturalWidth;
+        const nh = img.naturalHeight;
+        if (nw > 0 && nh > 0 && rect.width > 0 && rect.height > 0) {
+          // object-fit: contain draws the image centred inside the box.
+          const scale = Math.min(rect.width / nw, rect.height / nh);
+          width = nw * scale;
+          left = rect.left + (rect.width - width) / 2;
+          top = rect.top + (rect.height - nh * scale) / 2;
+        }
+        const inset = 10;
+        badge.style.maxWidth = Math.max(48, Math.round(width - inset * 2)) + 'px';
+        badge.style.left = Math.max(4, Math.round(left - stageRect.left + stage.scrollLeft + inset)) + 'px';
+        badge.style.top = Math.max(4, Math.round(top - stageRect.top + stage.scrollTop + inset)) + 'px';
       }
 
       function positionWidth() {
@@ -714,6 +867,7 @@ VIEWER_PAGE = textwrap.dedent(
         stage.classList.remove('is-zoomed');
         stage.scrollLeft = 0;
         stage.scrollTop = 0;
+        badge.hidden = true;
         hideMessage();
         img.alt = name;
         img.classList.remove('is-failed');
@@ -725,6 +879,7 @@ VIEWER_PAGE = textwrap.dedent(
           img.classList.remove('is-loading');
           spinner.hidden = true;
           preloadNeighbors();
+          updateNameBadge();
         };
         img.onerror = async () => {
           if (token !== loadToken) return;
@@ -737,6 +892,7 @@ VIEWER_PAGE = textwrap.dedent(
           img.classList.remove('is-loading');
           img.classList.add('is-failed');
           spinner.hidden = true;
+          badge.hidden = true;
           showMessage('Could not load ' + name + '.');
           prunePreloads();
         };
@@ -930,6 +1086,8 @@ VIEWER_PAGE = textwrap.dedent(
         lastTap = null;
       });
 
+      window.addEventListener('resize', placeNameBadge);
+
       async function init() {
         try {
           const response = await fetch('/api/manifest', {
@@ -953,6 +1111,10 @@ VIEWER_PAGE = textwrap.dedent(
           }
           count = data.count;
           names = data.names;
+          characters =
+            Array.isArray(data.characters) && data.characters.length === data.count
+              ? data.characters
+              : [];
           current = 0;
           positionInput.disabled = false;
           syncPosition();

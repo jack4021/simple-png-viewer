@@ -168,6 +168,9 @@ rejects such HTTPS attempts and logs them at most once per minute per device.
   and drag to pan around it; double-tap again to return to the full-width view.
   The arrows and the position box keep working while zoomed, and moving to
   another image resets the zoom.
+- When a PNG has a `character` text chunk (the generated portraits do), its
+  value is shown as a small label in the top-left corner of the image. Images
+  without that chunk, or with an unusable value, show no label.
 
 ## Controls
 
