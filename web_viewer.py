@@ -59,6 +59,7 @@ GENERATED_PIN_DIGITS = 6
 MAX_LOGIN_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 60.0
 MAX_LOGIN_BODY_BYTES = 1024
+MAX_DISCARD_BODY_BYTES = 64 * 1024
 SESSION_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
 MAX_SESSIONS = 128
 REQUEST_TIMEOUT_SECONDS = 30
@@ -95,6 +96,9 @@ def hostname_is_allowed(hostname: str) -> bool:
         return False
     if name in local_host_names():
         return True
+    labels = name.split(".")
+    if len(labels) >= 2 and labels[-1] in ("local", "localhost") and all(labels):
+        return True
     try:
         ipaddress.ip_address(name)
     except ValueError:
@@ -103,6 +107,9 @@ def hostname_is_allowed(hostname: str) -> bool:
 
 
 def host_header_is_allowed(host_header: str | None) -> bool:
+    if not host_header:
+        return False
+    host_header = host_header.strip(" \t")
     if not host_header:
         return False
     if any(ch in host_header for ch in "\r\n\t /\\?#@,"):
@@ -121,6 +128,7 @@ def host_header_is_allowed(host_header: str | None) -> bool:
 
 
 def origin_is_allowed(origin: str) -> bool:
+    origin = origin.strip(" \t")
     if origin == "null":
         return False
     try:
@@ -956,7 +964,40 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
     sys_version = ""
     timeout = REQUEST_TIMEOUT_SECONDS
 
+    def _reject_malformed_request(self, requestline: str, message: str) -> bool:
+        self.close_connection = True
+        self.command = None
+        self.request_version = self.protocol_version
+        self.requestline = requestline
+        self.send_error(HTTPStatus.BAD_REQUEST, message)
+        return False
+
+    def parse_request(self) -> bool:
+        # Keep binary/TLS probes out of the request-line logger, which would
+        # otherwise dump the whole ClientHello as escaped hex bytes.
+        requestline = self.raw_requestline.rstrip(b"\r\n")
+        if requestline.startswith(b"\x16\x03"):
+            return self._reject_malformed_request(
+                "<HTTPS/TLS request>",
+                "HTTPS is not supported; use http:// instead",
+            )
+        if not requestline.isascii() or any(
+            byte < 0x20 or byte == 0x7F for byte in requestline
+        ):
+            return self._reject_malformed_request(
+                "<malformed request>", "Malformed request"
+            )
+        return super().parse_request()
+
     def log_message(self, format: str, *args: object) -> None:
+        # Browsers often open idle preconnect/keep-alive sockets that never
+        # send a request; the handler timeout closes them without an error.
+        if (
+            format == "Request timed out: %r"
+            and args
+            and isinstance(args[0], TimeoutError)
+        ):
+            return
         # Normal requests (especially image preloads) would flood the
         # terminal, but keep errors and failed logins visible.
         if format == '"%s" %s %s' and len(args) >= 2:
@@ -970,7 +1011,9 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
 
     def end_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        # no-referrer makes Chromium send Origin: null on same-origin form
+        # submissions, which the login CSRF check would reject.
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         super().end_headers()
@@ -988,6 +1031,8 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.end_headers()
+        if self.command == "HEAD":
+            return
         try:
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -1032,7 +1077,25 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             len(origins) == 1 and origin_is_allowed(origins[0])
         )
 
+    def _discard_request_body(self) -> None:
+        """Drain a small request body so closing doesn't reset the response."""
+        raw_lengths = self.headers.get_all("Content-Length") or []
+        if len(raw_lengths) != 1:
+            return
+        raw_length = raw_lengths[0].strip()
+        if not raw_length.isascii() or not raw_length.isdigit():
+            return
+        remaining = int(raw_length)
+        if remaining > MAX_DISCARD_BODY_BYTES:
+            return
+        while remaining > 0:
+            chunk = self.rfile.read(min(64 * 1024, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
     def _reject_request(self, status: int, message: str) -> None:
+        self._discard_request_body()
         self.close_connection = True
         self._send_text(
             status,
@@ -1052,6 +1115,9 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             {"Cache-Control": "no-store"},
         )
         return False
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
 
     def do_GET(self) -> None:
         if not self._host_valid():
@@ -1115,6 +1181,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             if raw_length.isascii() and raw_length.isdigit():
                 length = int(raw_length)
         if length < 0 or length > MAX_LOGIN_BODY_BYTES:
+            self._discard_request_body()
             self.close_connection = True
             self._send_bytes(
                 HTTPStatus.BAD_REQUEST,
@@ -1214,6 +1281,8 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "private, no-cache")
             self.send_header("ETag", etag)
             self.end_headers()
+            if self.command == "HEAD":
+                return
             remaining = info.st_size
             try:
                 while remaining > 0:

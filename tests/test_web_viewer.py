@@ -130,6 +130,7 @@ class AuthenticationTests(ServerTestCase):
         self.assertNotIn(b"private-photo.png", body)
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(headers.get("Referrer-Policy"), "same-origin")
         self.assertEqual(headers.get("X-Frame-Options"), "DENY")
         self.assertIn("default-src 'none'", headers.get("Content-Security-Policy", ""))
 
@@ -190,6 +191,35 @@ class AuthenticationTests(ServerTestCase):
         self.assertIn(b'id="next"', body)
         self.assertIn(b"pointerdown", body)
         self.assertNotIn(b'<form action="/login"', body)
+
+    def test_head_requests_return_headers_without_a_body(self) -> None:
+        self.start_server(self.make_paths(("one.png",)))
+        _status, _headers, cookie = self.login()
+        auth = {"Cookie": cookie}
+
+        for path in ("/", "/api/manifest", "/image/0", "/missing"):
+            with self.subTest(path=path):
+                get_status, get_headers, get_body = self.request(
+                    "GET", path, headers=auth
+                )
+                head_status, head_headers, head_body = self.request(
+                    "HEAD", path, headers=auth
+                )
+                self.assertEqual(head_status, get_status)
+                self.assertEqual(head_body, b"")
+                self.assertEqual(
+                    head_headers.get("Content-Length"), str(len(get_body))
+                )
+                self.assertEqual(
+                    head_headers.get("Content-Type"), get_headers.get("Content-Type")
+                )
+                if path == "/image/0":
+                    self.assertEqual(head_headers.get("ETag"), get_headers.get("ETag"))
+
+        status, headers, body = self.request("HEAD", "/favicon.ico", headers=auth)
+        self.assertEqual(status, 204)
+        self.assertEqual(body, b"")
+        self.assertIsNone(headers.get("Content-Length"))
 
     def test_unknown_session_cookie_is_rejected(self) -> None:
         self.start_server()
@@ -323,6 +353,21 @@ class AuthenticationTests(ServerTestCase):
         self.assertEqual(status, 404)
         self.assertEqual(headers.get("Connection"), "close")
 
+    def test_rejected_post_with_body_returns_its_error_response(self) -> None:
+        self.start_server()
+        status, headers, body = self.request(
+            "POST",
+            "/login",
+            body=b"pin=246810",
+            headers={
+                "Host": "evil.example",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(headers.get("Connection"), "close")
+        self.assertIn(b"Invalid Host header", body)
+
     def test_short_image_read_closes_connection(self) -> None:
         paths = self.make_paths(("one.png",))
         self.start_server(paths)
@@ -371,6 +416,10 @@ class RequestValidationTests(ServerTestCase):
             f"127.0.0.1:{self.port}",
             "localhost",
             f"localhost:{self.port}",
+            "my-pc.local",
+            f"my-pc.local:{self.port}",
+            "viewer.localhost",
+            f"viewer.localhost:{self.port}",
         ):
             with self.subTest(host=host):
                 status, _headers, _body = self.request(
@@ -410,6 +459,39 @@ class RequestValidationTests(ServerTestCase):
 
     def test_handler_has_request_timeout(self) -> None:
         self.assertEqual(ViewerRequestHandler.timeout, REQUEST_TIMEOUT_SECONDS)
+
+    def test_tls_and_binary_requests_are_logged_without_hex_dumps(self) -> None:
+        self.start_server()
+        cases = (
+            (b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + b"\xff" * 32, "HTTPS/TLS"),
+            (b"\x00\x01\x02\x03\xff\xfe\r\n\r\n", "malformed request"),
+        )
+        for payload, expected in cases:
+            with self.subTest(expected=expected):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    chunks = []
+                    with socket.create_connection(
+                        ("127.0.0.1", self.port), timeout=5
+                    ) as sock:
+                        sock.sendall(payload)
+                        sock.shutdown(socket.SHUT_WR)
+                        while True:
+                            data = sock.recv(4096)
+                            if not data:
+                                break
+                            chunks.append(data)
+                    for _ in range(50):
+                        if expected in stderr.getvalue():
+                            break
+                        time.sleep(0.02)
+                response = b"".join(chunks)
+                output = stderr.getvalue()
+                self.assertTrue(response.startswith(b"HTTP/1.1 400"))
+                self.assertIn(expected, output)
+                self.assertNotIn("\\x16", output)
+                self.assertNotIn("Bad request syntax", output)
+                self.assertNotIn("Traceback", output)
 
 
 class ViewerStateTests(unittest.TestCase):
@@ -452,6 +534,22 @@ class ViewerStateTests(unittest.TestCase):
 
 
 class ConnectionErrorReportingTests(ServerTestCase):
+    def test_idle_connection_timeouts_are_not_logged(self) -> None:
+        with patch.object(ViewerRequestHandler, "timeout", 0.05):
+            self.start_server()
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                with socket.create_connection(
+                    ("127.0.0.1", self.port), timeout=5
+                ) as sock:
+                    time.sleep(0.2)
+                    try:
+                        sock.recv(1)
+                    except ConnectionError:
+                        pass
+                time.sleep(0.05)
+            self.assertEqual(stderr.getvalue(), "")
+
     def test_dropped_client_connections_are_not_logged(self) -> None:
         server, _app = self.start_server()
 

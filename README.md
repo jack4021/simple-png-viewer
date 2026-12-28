@@ -140,7 +140,8 @@ in a URL. Five wrong attempts from the same device within a minute temporarily
 block further attempts. A successful login sets a session cookie that lasts
 until the browser closes or the server restarts, and expires after 24 hours
 without activity. The server only accepts requests whose `Host` header is a
-local hostname or an IP address, and rejects cross-origin login requests.
+local hostname (including `.local` mDNS names) or an IP address, and rejects
+cross-origin login requests.
 
 The connection is plain HTTP, not HTTPS, so use it only on a network you trust.
 Anyone on that network who knows the PIN can view the listed images while the
