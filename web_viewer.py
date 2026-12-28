@@ -63,6 +63,7 @@ MAX_DISCARD_BODY_BYTES = 64 * 1024
 SESSION_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
 MAX_SESSIONS = 128
 REQUEST_TIMEOUT_SECONDS = 30
+TLS_LOG_INTERVAL_SECONDS = 60.0
 IMAGE_PATH_RE = re.compile(r"/image/([0-9]{1,9})")
 CONTENT_SECURITY_POLICY = (
     "default-src 'none'; "
@@ -692,6 +693,18 @@ VIEWER_PAGE = textwrap.dedent(
         }
       }
 
+      async function sessionExpired() {
+        try {
+          const response = await fetch('/api/manifest', {
+            cache: 'no-store',
+            credentials: 'same-origin',
+          });
+          return response.status === 401;
+        } catch (error) {
+          return false;
+        }
+      }
+
       function render() {
         if (count === 0) return;
         const token = ++loadToken;
@@ -713,8 +726,14 @@ VIEWER_PAGE = textwrap.dedent(
           spinner.hidden = true;
           preloadNeighbors();
         };
-        img.onerror = () => {
+        img.onerror = async () => {
           if (token !== loadToken) return;
+          const expired = await sessionExpired();
+          if (token !== loadToken) return;
+          if (expired) {
+            window.location.reload();
+            return;
+          }
           img.classList.remove('is-loading');
           img.classList.add('is-failed');
           spinner.hidden = true;
@@ -969,7 +988,13 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         self.command = None
         self.request_version = self.protocol_version
         self.requestline = requestline
-        self.send_error(HTTPStatus.BAD_REQUEST, message)
+        # Send the rejection directly instead of via send_error(): send_error()
+        # logs a second "code 400, message ..." line for every malformed request.
+        self._send_text(
+            HTTPStatus.BAD_REQUEST,
+            message + "\n",
+            {"Connection": "close", "Cache-Control": "no-store"},
+        )
         return False
 
     def parse_request(self) -> bool:
@@ -1001,6 +1026,10 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         # Normal requests (especially image preloads) would flood the
         # terminal, but keep errors and failed logins visible.
         if format == '"%s" %s %s' and len(args) >= 2:
+            if args[0] == "<HTTPS/TLS request>" and not self.server.should_log_tls_probe(
+                self.client_address[0]
+            ):
+                return
             try:
                 status = int(args[1])
             except (TypeError, ValueError):
@@ -1312,7 +1341,22 @@ class WebViewerServer(ThreadingHTTPServer):
         handler: type[BaseHTTPRequestHandler] = ViewerRequestHandler,
     ) -> None:
         self.app = app
+        self._tls_log_lock = threading.Lock()
+        self._tls_log_last: dict[str, float] = {}
         super().__init__(server_address, handler)
+
+    def should_log_tls_probe(self, client_address: str) -> bool:
+        """Rate-limit HTTPS probes, which browsers retry in bursts."""
+        now = time.monotonic()
+        with self._tls_log_lock:
+            last = self._tls_log_last.get(client_address)
+            if last is not None and now - last < TLS_LOG_INTERVAL_SECONDS:
+                return False
+            if len(self._tls_log_last) >= 256:
+                oldest = min(self._tls_log_last, key=self._tls_log_last.get)
+                del self._tls_log_last[oldest]
+            self._tls_log_last[client_address] = now
+            return True
 
     def handle_error(self, request: object, client_address: object) -> None:
         # Browsers and phones routinely drop connections mid-request (closing

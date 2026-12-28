@@ -190,6 +190,8 @@ class AuthenticationTests(ServerTestCase):
         self.assertIn(b'id="prev"', body)
         self.assertIn(b'id="next"', body)
         self.assertIn(b"pointerdown", body)
+        self.assertIn(b"async function sessionExpired()", body)
+        self.assertIn(b"const expired = await sessionExpired();", body)
         self.assertNotIn(b'<form action="/login"', body)
 
     def test_head_requests_return_headers_without_a_body(self) -> None:
@@ -489,9 +491,43 @@ class RequestValidationTests(ServerTestCase):
                 output = stderr.getvalue()
                 self.assertTrue(response.startswith(b"HTTP/1.1 400"))
                 self.assertIn(expected, output)
+                self.assertNotIn("code 400", output)
                 self.assertNotIn("\\x16", output)
                 self.assertNotIn("Bad request syntax", output)
                 self.assertNotIn("Traceback", output)
+
+    def send_tls_probe(self) -> bytes:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03" + b"\xff" * 32)
+            sock.shutdown(socket.SHUT_WR)
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        return b"".join(chunks)
+
+    def test_repeated_tls_probes_are_logged_once_per_window(self) -> None:
+        self.start_server()
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            for _ in range(4):
+                response = self.send_tls_probe()
+                self.assertTrue(response.startswith(b"HTTP/1.1 400"))
+        output = stderr.getvalue()
+        self.assertEqual(output.count("<HTTPS/TLS request>"), 1)
+        self.assertNotIn("code 400", output)
+
+    def test_tls_probe_is_logged_again_after_window(self) -> None:
+        self.start_server()
+        with patch("web_viewer.TLS_LOG_INTERVAL_SECONDS", 0.0):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                for _ in range(2):
+                    response = self.send_tls_probe()
+                    self.assertTrue(response.startswith(b"HTTP/1.1 400"))
+        self.assertEqual(stderr.getvalue().count("<HTTPS/TLS request>"), 2)
 
 
 class ViewerStateTests(unittest.TestCase):

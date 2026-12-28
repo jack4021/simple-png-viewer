@@ -139,13 +139,17 @@ saves it to `config.yaml`. The PIN is checked on the server and is never put
 in a URL. Five wrong attempts from the same device within a minute temporarily
 block further attempts. A successful login sets a session cookie that lasts
 until the browser closes or the server restarts, and expires after 24 hours
-without activity. The server only accepts requests whose `Host` header is a
-local hostname (including `.local` mDNS names) or an IP address, and rejects
-cross-origin login requests.
+without activity. If an open viewer page loses its session, for example after
+a server restart, it reloads to the PIN screen. The server only accepts
+requests whose `Host` header is a local hostname (including `.local` mDNS
+names) or an IP address, and rejects cross-origin login requests.
 
 The connection is plain HTTP, not HTTPS, so use it only on a network you trust.
 Anyone on that network who knows the PIN can view the listed images while the
-server is running.
+server is running. Some browsers try to upgrade typed or reloaded LAN addresses
+to `https://` automatically; open the printed `http://` URL instead or turn off
+the browser's HTTPS-only/HTTPS-First setting for this address. The server
+rejects such HTTPS attempts and logs them at most once per minute per device.
 
 ### Web controls
 
