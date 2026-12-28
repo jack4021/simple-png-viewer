@@ -5,6 +5,10 @@ A small, single-file PNG viewer for Windows, macOS, and Linux, built with
 [Pillow](https://python-pillow.org/). Point it at a `.png` file, a list of
 PNG files, or a folder of PNGs and browse them with the arrow keys.
 
+A separate `web_viewer.py` offers the same folder browsing in a web browser,
+including on a phone on the same Wi-Fi. It requires a PIN and is started
+separately from the desktop viewer.
+
 ## Features
 
 - Open a PNG file directly to show only that file, pass several PNG files to
@@ -98,6 +102,59 @@ If no `path` is given, the viewer opens the folder configured as
 Only files directly inside the folder are listed; subfolders are ignored, and
 the list only includes files with a `.png` extension (case-insensitive).
 
+## Web viewer
+
+Start the web viewer separately from the desktop viewer:
+
+```sh
+python web_viewer.py "C:\path\to\folder"
+python web_viewer.py "C:\path\to\one.png" "C:\path\to\two.png"
+python web_viewer.py
+```
+
+It accepts the same path arguments as `viewer.py` (including `default_folder`
+when omitted) and uses the saved sort order from `config.yaml`. The port is
+chosen randomly on the first launch, saved in `web_viewer.json` next to the
+script, and reused on later launches when it is still free. If another program
+has taken the saved port, a new free port is chosen and saved.
+
+The viewer listens on all IPv4 interfaces and prints a local URL plus LAN
+URL(s). On first launch, Windows may ask for firewall permission; allow Python
+on private networks so a phone on the same Wi-Fi can connect. Pass
+`--no-browser` to skip opening the local URL automatically.
+
+### PIN
+
+The web viewer asks for a PIN before showing the page, its image list, or any
+image. Set a 4-12 digit PIN in `config.yaml`; quote it so leading zeros are
+kept:
+
+```yaml
+web:
+  pin: "012345"
+```
+
+If `web.pin` is empty or missing, `web_viewer.py` generates a 6-digit PIN and
+saves it to `config.yaml`. The PIN is checked on the server and is never put
+in a URL. Five wrong attempts from the same device within a minute temporarily
+block further attempts. A successful login sets a session cookie that lasts
+until the browser closes or the server restarts.
+
+The connection is plain HTTP, not HTTPS, so use it only on a network you trust.
+Anyone on that network who knows the PIN can view the listed images while the
+server is running.
+
+### Web controls
+
+- Use the on-screen left/right arrows, swipe left/right on the image, or press
+  `Left` / `Right` to move between images. Navigation wraps at the ends.
+- Tap or click the number in the top-center `x of N` control, type an image
+  number, and press `Enter` (or leave the field) to jump there. `Escape` cancels
+  the edit. Out-of-range numbers are clamped to the first or last image.
+- The browser displays the original PNG files directly. The previous and next
+  images are preloaded, and a missing or unreadable file shows an error message
+  without breaking navigation.
+
 ## Controls
 
 | Input              | Action                                                     |
@@ -146,6 +203,9 @@ view:
 slideshow:
   interval: 3  # positive seconds (maximum 86400); menu presets: 1, 2, 3, 5, 10, 20, 30, 60
   shuffle: false  # true plays the slideshow in random order
+
+web:
+  pin: ""  # 4-12 digits for web_viewer.py; empty generates and saves a 6-digit PIN
 ```
 
 Unknown keys are preserved when the viewer saves its menu options, so future
@@ -153,14 +213,20 @@ settings can be added to the same file.
 
 ## Files
 
-- `viewer.py` — the entire application (argument parsing, folder listing,
+- `viewer.py` — the desktop application (argument parsing, folder listing,
   sorting, image loading, configuration, and the Tkinter interface).
+- `web_viewer.py` — the separate browser/phone viewer, PIN login, HTTP server,
+  and embedded page assets. It reuses the desktop viewer's path, sorting, and
+  configuration helpers.
 - `config.example.yaml` — example configuration template to copy to
   `config.yaml`.
-- `config.yaml` — your local settings (created when you change a menu option;
+- `config.yaml` — your local settings (created when you change a menu option
+  or when the web viewer generates a PIN; not committed).
+- `web_viewer.json` — the saved port for the web viewer (created on first run;
   not committed).
 - `tests/` — headless unit and regression tests for configuration, file
-  collection, sorting, image loading, metadata, and viewer state.
+  collection, sorting, image loading, metadata, viewer state, web login,
+  HTTP endpoints, and saved-port behavior.
 - `LICENSE` — the MIT License.
 
 ## License
@@ -175,3 +241,5 @@ This project is licensed under the [MIT License](LICENSE).
 - The folder listing is captured at startup, so adding, removing, or renaming
   files requires restarting the viewer. Edits to an already listed PNG are
   loaded the next time it is shown.
+- The web viewer uses plain HTTP without TLS and has no logout button; restart
+  it to invalidate existing sessions and require the PIN again.

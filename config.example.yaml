@@ -26,3 +26,9 @@ slideshow:
   interval: 3
   # Set to true to play images in random order instead of the sort order.
   shuffle: false
+
+web:
+  # PIN for the separate web viewer (4-12 digits, quoted so leading zeros
+  # are kept). Leave empty and web_viewer.py will generate a 6-digit PIN and
+  # save it here on its first run.
+  pin: ""

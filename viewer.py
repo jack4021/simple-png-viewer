@@ -43,6 +43,9 @@ DEFAULT_SORT_BY = "name"
 DEFAULT_SHOW_METADATA = False
 DEFAULT_SLIDESHOW_INTERVAL = 3
 DEFAULT_SLIDESHOW_SHUFFLE = False
+DEFAULT_WEB_PIN = ""
+WEB_PIN_MIN_LENGTH = 4
+WEB_PIN_MAX_LENGTH = 12
 SLIDESHOW_SPEED_OPTIONS: tuple[tuple[str, int], ...] = (
     ("1 second", 1),
     ("2 seconds", 2),
@@ -78,7 +81,18 @@ def default_config() -> dict:
             "interval": DEFAULT_SLIDESHOW_INTERVAL,
             "shuffle": DEFAULT_SLIDESHOW_SHUFFLE,
         },
+        "web": {"pin": DEFAULT_WEB_PIN},
     }
+
+
+def is_valid_web_pin(value: object) -> bool:
+    """Return whether value is a PIN usable by the separate web viewer."""
+    return (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdigit()
+        and WEB_PIN_MIN_LENGTH <= len(value) <= WEB_PIN_MAX_LENGTH
+    )
 
 
 def is_valid_slideshow_interval(value: object) -> bool:
@@ -197,11 +211,27 @@ def load_config(path: Path) -> dict:
             )
         slideshow["shuffle"] = DEFAULT_SLIDESHOW_SHUFFLE
 
+    web = config.get("web")
+    if not isinstance(web, dict):
+        web = {}
+        config["web"] = web
+
+    pin = web.get("pin")
+    if pin is None or pin == "":
+        web["pin"] = DEFAULT_WEB_PIN
+    elif not is_valid_web_pin(pin):
+        print(
+            f"viewer.py: web.pin in {path} must be {WEB_PIN_MIN_LENGTH} to "
+            f"{WEB_PIN_MAX_LENGTH} digits in quotes; leaving it empty",
+            file=sys.stderr,
+        )
+        web["pin"] = DEFAULT_WEB_PIN
+
     return config
 
 
-def save_config(path: Path, config: dict) -> None:
-    """Write the config as YAML, reporting errors without closing the viewer."""
+def save_config(path: Path, config: dict) -> bool:
+    """Write the config as YAML, returning whether it was saved."""
     try:
         text = yaml.safe_dump(config, sort_keys=False, default_flow_style=False)
         temp_path = path.with_name(path.name + ".tmp")
@@ -209,6 +239,8 @@ def save_config(path: Path, config: dict) -> None:
         os.replace(temp_path, path)
     except (OSError, yaml.YAMLError) as exc:
         print(f"viewer.py: cannot save config {path}: {exc}", file=sys.stderr)
+        return False
+    return True
 
 
 def sort_images(

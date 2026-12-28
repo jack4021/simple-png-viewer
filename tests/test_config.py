@@ -9,7 +9,13 @@ from unittest.mock import patch
 
 import yaml
 
-from viewer import default_config, is_valid_slideshow_interval, load_config, save_config
+from viewer import (
+    default_config,
+    is_valid_slideshow_interval,
+    is_valid_web_pin,
+    load_config,
+    save_config,
+)
 
 
 class ConfigLoadingTests(unittest.TestCase):
@@ -47,6 +53,7 @@ class ConfigLoadingTests(unittest.TestCase):
                 "sort": {"by": "created", "reverse": True},
                 "view": {"metadata": True},
                 "slideshow": {"interval": 1.5, "shuffle": True},
+                "web": {"pin": "012345"},
                 "future": {"enabled": True, "values": [1, 2]},
             }
             path = Path(directory) / "config.yaml"
@@ -60,15 +67,23 @@ class ConfigLoadingTests(unittest.TestCase):
             "sort": {"by": "unknown", "reverse": "false", "future": 7},
             "view": {"metadata": "yes"},
             "slideshow": {"interval": 0, "shuffle": 1},
+            "web": {"pin": "12ab", "future": 9},
             "future": {"enabled": True},
         }
 
-        config = self.load_text(yaml.safe_dump(data))
+        stderr = io.StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.yaml"
+            path.write_text(yaml.safe_dump(data), encoding="utf-8")
+            with redirect_stderr(stderr):
+                config = load_config(path)
 
         expected = default_config()
         expected["sort"]["future"] = 7
+        expected["web"]["future"] = 9
         expected["future"] = {"enabled": True}
         self.assertEqual(config, expected)
+        self.assertIn("web.pin", stderr.getvalue())
 
     def test_default_config_returns_independent_nested_values(self) -> None:
         first = default_config()
@@ -79,6 +94,29 @@ class ConfigLoadingTests(unittest.TestCase):
 
         self.assertEqual(second, default_config())
         self.assertNotEqual(first, second)
+
+
+class WebPinTests(unittest.TestCase):
+    def test_valid_pins(self) -> None:
+        for value in ("1234", "012345", "987654321012"):
+            with self.subTest(value=value):
+                self.assertTrue(is_valid_web_pin(value))
+
+    def test_invalid_pins(self) -> None:
+        for value in (
+            "",
+            None,
+            1234,
+            True,
+            "123",
+            "1234567890123",
+            "12 34",
+            "12ab",
+            "１２３４",
+            "١٢٣٤",
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(is_valid_web_pin(value))
 
 
 class SlideshowIntervalTests(unittest.TestCase):
@@ -113,9 +151,10 @@ class ConfigSavingTests(unittest.TestCase):
             config["sort"] = {"by": "modified", "reverse": True}
             config["view"]["metadata"] = True
             config["slideshow"] = {"interval": 2.5, "shuffle": True}
+            config["web"]["pin"] = "012345"
             config["future"] = {"enabled": True}
 
-            save_config(path, config)
+            self.assertTrue(save_config(path, config))
 
             self.assertEqual(load_config(path), config)
             self.assertFalse(path.with_name(path.name + ".tmp").exists())
@@ -127,8 +166,9 @@ class ConfigSavingTests(unittest.TestCase):
 
             with patch("viewer.Path.write_text", side_effect=OSError("disk full")):
                 with redirect_stderr(stderr):
-                    save_config(path, default_config())
+                    saved = save_config(path, default_config())
 
+            self.assertFalse(saved)
             self.assertIn("cannot save config", stderr.getvalue())
             self.assertFalse(path.exists())
 

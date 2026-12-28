@@ -1,0 +1,1193 @@
+"""A separate web viewer for browsing a folder of PNG images.
+
+Usage:
+    python web_viewer.py "C:\\path\\to\\folder"
+    python web_viewer.py "C:\\path\\to\\one.png" "C:\\path\\to\\two.png"
+    python web_viewer.py
+
+With no path, the viewer uses default_folder from config.yaml. A PIN is
+required before the viewer, its image list, or any image can be fetched.
+Set web.pin in config.yaml (4-12 digits); if it is empty, this script generates
+a 6-digit PIN and saves it there. The server listens on all IPv4 interfaces so
+a phone on the same Wi-Fi can open the printed LAN URL. The chosen port is
+saved in web_viewer.json and reused on later launches when still available.
+"""
+
+from __future__ import annotations
+
+import argparse
+import html
+import hmac
+import ipaddress
+import json
+import math
+import os
+import re
+import secrets
+import socket
+import sys
+import textwrap
+import threading
+import time
+import urllib.parse
+import webbrowser
+from dataclasses import dataclass
+from http import HTTPStatus
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Callable
+
+from viewer import (
+    APP_DIR,
+    ViewerError,
+    collect_folder_images,
+    collect_image_files,
+    config_path,
+    is_valid_web_pin,
+    load_config,
+    save_config,
+)
+
+STATE_FILENAME = "web_viewer.json"
+SESSION_COOKIE = "img_viewer_session"
+MIN_PORT = 1024
+MAX_PORT = 65535
+DEFAULT_HOST = "0.0.0.0"
+GENERATED_PIN_DIGITS = 6
+MAX_LOGIN_FAILURES = 5
+LOGIN_WINDOW_SECONDS = 60.0
+MAX_LOGIN_BODY_BYTES = 1024
+IMAGE_PATH_RE = re.compile(r"/image/([0-9]+)")
+CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; "
+    "img-src 'self' data:; "
+    "connect-src 'self'; "
+    "style-src 'unsafe-inline'; "
+    "script-src 'unsafe-inline'; "
+    "form-action 'self'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'"
+)
+
+
+# ---------------------------------------------------------------------------
+# Saved port
+
+
+def state_path() -> Path:
+    return APP_DIR / STATE_FILENAME
+
+
+def load_saved_port(path: Path) -> int | None:
+    """Return the saved port, or None when missing, invalid, or unreadable."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError) as exc:
+        print(f"web_viewer.py: cannot read port state {path}: {exc}", file=sys.stderr)
+        return None
+
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        print(
+            f"web_viewer.py: ignoring invalid port state {path}: {exc}",
+            file=sys.stderr,
+        )
+        return None
+
+    port = data.get("port") if isinstance(data, dict) else None
+    if (
+        isinstance(port, bool)
+        or not isinstance(port, int)
+        or not MIN_PORT <= port <= MAX_PORT
+    ):
+        print(f"web_viewer.py: ignoring invalid port in {path}", file=sys.stderr)
+        return None
+    return port
+
+
+def save_saved_port(path: Path, port: int) -> bool:
+    """Atomically store the chosen port, returning whether it was saved."""
+    try:
+        text = json.dumps({"port": port}) + "\n"
+        temp_path = path.with_name(path.name + ".tmp")
+        temp_path.write_text(text, encoding="utf-8")
+        os.replace(temp_path, path)
+    except OSError as exc:
+        print(f"web_viewer.py: cannot save port state {path}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
+# ---------------------------------------------------------------------------
+# PIN setup
+
+
+@dataclass(frozen=True)
+class PinSetup:
+    pin: str
+    generated: bool
+    persisted: bool
+
+
+def generate_web_pin() -> str:
+    """Return a random six-digit PIN without a leading zero."""
+    return str(secrets.randbelow(900_000) + 100_000)
+
+
+def ensure_web_pin(config: dict, config_file: Path) -> PinSetup:
+    """Return the configured PIN, generating and saving one when empty."""
+    web = config.get("web")
+    if not isinstance(web, dict):
+        web = {}
+        config["web"] = web
+
+    pin = web.get("pin")
+    if isinstance(pin, str) and is_valid_web_pin(pin):
+        return PinSetup(pin, generated=False, persisted=True)
+
+    pin = generate_web_pin()
+    web["pin"] = pin
+    persisted = save_config(config_file, config)
+    return PinSetup(pin, generated=True, persisted=persisted)
+
+
+# ---------------------------------------------------------------------------
+# Login state
+
+
+@dataclass(frozen=True)
+class LoginResult:
+    ok: bool
+    throttled: bool
+    retry_after: int
+    token: str | None
+
+
+class ViewerApp:
+    """State shared by all HTTP handler threads."""
+
+    def __init__(
+        self,
+        paths: list[Path],
+        pin: str,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if not is_valid_web_pin(pin):
+            raise ValueError("web PIN must be 4 to 12 digits")
+        self.paths = list(paths)
+        self.pin = pin
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._sessions: set[str] = set()
+        self._login_failures: dict[str, list[float]] = {}
+        self._manifest = json.dumps(
+            {
+                "count": len(self.paths),
+                "names": [path.name for path in self.paths],
+            },
+            ensure_ascii=True,
+        ).encode("utf-8")
+
+    @property
+    def manifest(self) -> bytes:
+        return self._manifest
+
+    def attempt_login(self, client: str, pin: str) -> LoginResult:
+        now = self._clock()
+        with self._lock:
+            attempts = [
+                attempt
+                for attempt in self._login_failures.get(client, [])
+                if now - attempt < LOGIN_WINDOW_SECONDS
+            ]
+            if attempts:
+                self._login_failures[client] = attempts
+            else:
+                self._login_failures.pop(client, None)
+
+            if len(attempts) >= MAX_LOGIN_FAILURES:
+                retry_after = max(
+                    1, math.ceil(LOGIN_WINDOW_SECONDS - (now - attempts[0]))
+                )
+                return LoginResult(False, True, retry_after, None)
+
+            if hmac.compare_digest(pin.encode("utf-8"), self.pin.encode("utf-8")):
+                self._login_failures.pop(client, None)
+                token = secrets.token_urlsafe(32)
+                self._sessions.add(token)
+                return LoginResult(True, False, 0, token)
+
+            attempts.append(now)
+            self._login_failures[client] = attempts
+            if len(attempts) >= MAX_LOGIN_FAILURES:
+                retry_after = max(
+                    1, math.ceil(LOGIN_WINDOW_SECONDS - (now - attempts[0]))
+                )
+                return LoginResult(False, True, retry_after, None)
+            return LoginResult(False, False, 0, None)
+
+    def is_authenticated(self, token: str | None) -> bool:
+        if not token:
+            return False
+        with self._lock:
+            return token in self._sessions
+
+
+# ---------------------------------------------------------------------------
+# Pages
+
+
+LOGIN_PAGE_TEMPLATE = textwrap.dedent(
+    """\
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="dark">
+    <title>PNG Viewer - PIN required</title>
+    <link rel="icon" href="data:,">
+    <style>
+    :root { color-scheme: dark; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    * { box-sizing: border-box; }
+    html, body { min-height: 100%; margin: 0; }
+    body {
+      min-height: 100vh; min-height: 100dvh; display: grid; place-items: center;
+      padding: 1.5rem; background: #151515; color: #e6e6e6;
+    }
+    .card {
+      width: min(100%, 22rem); padding: 1.75rem; border: 1px solid #303030;
+      border-radius: 14px; background: #1c1c1c; box-shadow: 0 18px 60px rgba(0, 0, 0, .35);
+    }
+    h1 { margin: 0 0 .4rem; font-size: 1.25rem; font-weight: 600; }
+    p { margin: 0 0 1.25rem; color: #a3a3a3; font-size: .95rem; line-height: 1.45; }
+    code { color: #d8d8d8; }
+    label { display: block; margin-bottom: .45rem; color: #cfcfcf; font-size: .9rem; }
+    input {
+      width: 100%; padding: .8rem 1rem; border: 1px solid #454545; border-radius: 9px;
+      background: #121212; color: #f5f5f5; font: inherit; font-size: 1.5rem;
+      letter-spacing: .3em; text-align: center; outline: none;
+    }
+    input:focus { border-color: #7aa7ff; box-shadow: 0 0 0 3px rgba(122, 167, 255, .22); }
+    button {
+      width: 100%; margin-top: 1rem; padding: .75rem 1rem; border: 0; border-radius: 9px;
+      background: #e6e6e6; color: #151515; font: inherit; font-weight: 650; cursor: pointer;
+    }
+    button:hover { background: #fff; }
+    button:focus-visible { outline: 2px solid #7aa7ff; outline-offset: 2px; }
+    .error {
+      margin: 0 0 1rem; padding: .65rem .75rem; border-radius: 8px;
+      background: rgba(255, 107, 107, .12); color: #ffb4b4; font-size: .9rem;
+    }
+    </style>
+    </head>
+    <body>
+    <main class="card">
+      <h1>PNG Viewer</h1>
+      <p>Enter the PIN from <code>config.yaml</code> to view the images.</p>
+      <!--ERROR-->
+      <form action="/login" method="post">
+        <label for="pin">PIN</label>
+        <input id="pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]*" minlength="4" maxlength="12" autocomplete="off" required autofocus>
+        <button type="submit">Unlock</button>
+      </form>
+    </main>
+    </body>
+    </html>
+    """
+)
+
+
+def login_page(error: str | None = None) -> bytes:
+    error_html = ""
+    if error:
+        error_html = (
+            '<div class="error" role="alert">' + html.escape(error, quote=True) + "</div>"
+        )
+    return LOGIN_PAGE_TEMPLATE.replace("<!--ERROR-->", error_html).encode("utf-8")
+
+
+VIEWER_PAGE = textwrap.dedent(
+    r"""
+    <!doctype html>
+    <html lang="en">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="dark">
+    <title>PNG Viewer</title>
+    <link rel="icon" href="data:,">
+    <style>
+    :root {
+      color-scheme: dark;
+      --bg: #151515;
+      --panel: #1d1d1d;
+      --border: #343434;
+      --fg: #e6e6e6;
+      --muted: #9e9e9e;
+      --accent: #7aa7ff;
+      --bar-height: 3.5rem;
+      font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      width: 100%; height: 100%; margin: 0; overflow: hidden;
+      background: var(--bg); color: var(--fg);
+    }
+    [hidden] { display: none !important; }
+    body { overscroll-behavior: none; }
+    .viewer {
+      height: 100vh; height: 100dvh; display: flex; flex-direction: column;
+      padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+      background: var(--bg);
+    }
+    .bar {
+      flex: none; height: var(--bar-height); display: flex; align-items: center;
+      justify-content: center; position: relative; z-index: 3;
+    }
+    .position {
+      display: inline-flex; align-items: center; gap: .5rem;
+      padding: .3rem .75rem; border: 1px solid var(--border); border-radius: 999px;
+      background: var(--panel); color: var(--muted); font-size: 1.02rem;
+      font-variant-numeric: tabular-nums; line-height: 1;
+    }
+    .position-input {
+      width: 2.5ch; padding: .18rem .3rem; border: 1px solid #4a4a4a; border-radius: 6px;
+      background: #121212; color: var(--fg); font: inherit;
+      font-variant-numeric: tabular-nums; text-align: center; line-height: 1.2; outline: none;
+    }
+    .position-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(122, 167, 255, .22); }
+    .position-input:disabled { opacity: .55; }
+    .position-total { white-space: nowrap; }
+    .stage {
+      position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden;
+      touch-action: pan-y; user-select: none; -webkit-user-select: none;
+    }
+    .frame {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      padding: 0 clamp(2.75rem, 6vw, 4.5rem) .9rem; pointer-events: none;
+    }
+    #image {
+      display: block; width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+      object-fit: contain; opacity: 1; transform: translate3d(0, 0, 0);
+      transition: transform 160ms ease, opacity 140ms ease;
+      -webkit-user-drag: none; pointer-events: none;
+    }
+    #image.is-loading { opacity: .28; }
+    #image.is-failed { opacity: 0; }
+    .stage.is-dragging #image { transition: none; }
+    .spinner {
+      position: absolute; left: 50%; top: 50%; width: 2.25rem; height: 2.25rem;
+      margin: -1.125rem 0 0 -1.125rem;
+      border: 3px solid rgba(255, 255, 255, .16); border-top-color: var(--fg);
+      border-radius: 50%; animation: spin .8s linear infinite; pointer-events: none;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .message {
+      position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      max-width: min(32rem, calc(100% - 8rem)); padding: .8rem 1rem;
+      border: 1px solid var(--border); border-radius: 10px;
+      background: rgba(24, 24, 24, .92); color: var(--fg); font-size: .98rem;
+      line-height: 1.45; text-align: center; overflow-wrap: anywhere; pointer-events: none;
+    }
+    .nav {
+      position: absolute; top: 50%; transform: translateY(-50%); z-index: 2;
+      display: grid; place-items: center; width: 3rem; height: 3rem; padding: 0;
+      border: 1px solid rgba(255, 255, 255, .14); border-radius: 50%;
+      background: rgba(24, 24, 24, .68); color: #f1f1f1; cursor: pointer;
+      backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px);
+      transition: background-color 120ms ease, opacity 120ms ease, transform 120ms ease;
+      touch-action: manipulation;
+    }
+    .nav:hover { background: rgba(52, 52, 52, .9); }
+    .nav:active { transform: translateY(-50%) scale(.94); }
+    .nav:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .nav:disabled { opacity: .25; cursor: default; pointer-events: none; }
+    .nav-prev { left: max(.55rem, env(safe-area-inset-left)); }
+    .nav-next { right: max(.55rem, env(safe-area-inset-right)); }
+    .nav svg { width: 1.5rem; height: 1.5rem; }
+    @media (max-height: 480px) {
+      :root { --bar-height: 2.9rem; }
+      .nav { width: 2.6rem; height: 2.6rem; }
+      .frame { padding-bottom: .35rem; }
+    }
+    @media (max-width: 420px) {
+      .frame { padding-left: 2.9rem; padding-right: 2.9rem; }
+      .nav { width: 2.6rem; height: 2.6rem; }
+      .nav-prev { left: .25rem; }
+      .nav-next { right: .25rem; }
+      .message { max-width: calc(100% - 6.5rem); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      #image, .nav { transition: none; }
+      .spinner { animation: none; }
+    }
+    </style>
+    </head>
+    <body>
+    <main class="viewer">
+      <header class="bar">
+        <div class="position" aria-label="Image position">
+          <input id="position" class="position-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" spellcheck="false" aria-label="Image number" value="1" disabled>
+          <span class="position-total" id="total">of &hellip;</span>
+        </div>
+      </header>
+      <section class="stage" id="stage" aria-label="Image viewer">
+        <div class="frame">
+          <img id="image" alt="" draggable="false">
+        </div>
+        <div class="spinner" id="spinner" aria-hidden="true"></div>
+        <div class="message" id="message" role="status" hidden>Loading&hellip;</div>
+        <button class="nav nav-prev" id="prev" type="button" aria-label="Previous image" title="Previous image (Left arrow)" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>
+        </button>
+        <button class="nav nav-next" id="next" type="button" aria-label="Next image" title="Next image (Right arrow)" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+        </button>
+      </section>
+    </main>
+    <script>
+    (() => {
+      'use strict';
+
+      const img = document.getElementById('image');
+      const spinner = document.getElementById('spinner');
+      const message = document.getElementById('message');
+      const stage = document.getElementById('stage');
+      const prevButton = document.getElementById('prev');
+      const nextButton = document.getElementById('next');
+      const positionInput = document.getElementById('position');
+      const totalLabel = document.getElementById('total');
+
+      let count = 0;
+      let names = [];
+      let current = 0;
+      let loadToken = 0;
+      let drag = null;
+      const preloads = new Map();
+
+      function mod(value, modulus) {
+        return ((value % modulus) + modulus) % modulus;
+      }
+
+      function imageUrl(index) {
+        return '/image/' + index;
+      }
+
+      function showMessage(text) {
+        message.textContent = text;
+        message.hidden = false;
+      }
+
+      function hideMessage() {
+        message.hidden = true;
+        message.textContent = '';
+      }
+
+      function positionWidth() {
+        const digits = Math.max(2, String(Math.max(count, 1)).length);
+        return (digits + 1.15) + 'ch';
+      }
+
+      function syncPosition() {
+        if (count === 0) return;
+        positionInput.value = String(current + 1);
+        positionInput.style.width = positionWidth();
+        totalLabel.textContent = 'of ' + count;
+        document.title = names[current] + ' (' + (current + 1) + ' of ' + count + ') - PNG Viewer';
+        const disabled = count <= 1;
+        prevButton.disabled = disabled;
+        nextButton.disabled = disabled;
+      }
+
+      function resetDragVisual() {
+        stage.classList.remove('is-dragging');
+        img.style.transform = '';
+      }
+
+      function prunePreloads() {
+        const keep = new Set();
+        if (count > 1) {
+          keep.add(mod(current + 1, count));
+          keep.add(mod(current - 1, count));
+        }
+        for (const index of Array.from(preloads.keys())) {
+          if (!keep.has(index)) preloads.delete(index);
+        }
+      }
+
+      function preloadNeighbors() {
+        if (count <= 1) {
+          preloads.clear();
+          return;
+        }
+        prunePreloads();
+        for (const index of [mod(current + 1, count), mod(current - 1, count)]) {
+          if (index === current || preloads.has(index)) continue;
+          const pre = new Image();
+          pre.decoding = 'async';
+          pre.src = imageUrl(index);
+          preloads.set(index, pre);
+        }
+      }
+
+      function render() {
+        if (count === 0) return;
+        const token = ++loadToken;
+        const index = current;
+        const name = names[index] || ('Image ' + (index + 1));
+        resetDragVisual();
+        hideMessage();
+        img.alt = name;
+        img.classList.remove('is-failed');
+        img.classList.add('is-loading');
+        spinner.hidden = false;
+
+        img.onload = () => {
+          if (token !== loadToken) return;
+          img.classList.remove('is-loading');
+          spinner.hidden = true;
+          preloadNeighbors();
+        };
+        img.onerror = () => {
+          if (token !== loadToken) return;
+          img.classList.remove('is-loading');
+          img.classList.add('is-failed');
+          spinner.hidden = true;
+          showMessage('Could not load ' + name + '.');
+          prunePreloads();
+        };
+        img.src = imageUrl(index);
+      }
+
+      function goTo(index) {
+        if (count === 0) return;
+        const next = mod(index, count);
+        if (next === current) {
+          syncPosition();
+          return;
+        }
+        current = next;
+        syncPosition();
+        render();
+      }
+
+      function step(delta) {
+        goTo(current + delta);
+      }
+
+      function restorePosition() {
+        if (count > 0) positionInput.value = String(current + 1);
+      }
+
+      function commitPosition() {
+        if (count === 0) return;
+        const raw = positionInput.value.trim();
+        if (!/^\d+$/.test(raw)) {
+          restorePosition();
+          return;
+        }
+        const requested = Number(raw);
+        const clamped = Math.min(Math.max(requested, 1), count);
+        positionInput.value = String(clamped);
+        goTo(clamped - 1);
+      }
+
+      positionInput.addEventListener('focus', () => {
+        window.setTimeout(() => {
+          if (document.activeElement === positionInput) positionInput.select();
+        }, 0);
+      });
+
+      positionInput.addEventListener('input', () => {
+        if (count === 0) return;
+        const maxDigits = String(count).length;
+        const cleaned = positionInput.value.replace(/\D+/g, '').slice(0, maxDigits);
+        if (positionInput.value !== cleaned) positionInput.value = cleaned;
+      });
+
+      positionInput.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          commitPosition();
+          positionInput.blur();
+        } else if (event.key === 'Escape') {
+          event.preventDefault();
+          restorePosition();
+          positionInput.blur();
+        }
+      });
+
+      positionInput.addEventListener('blur', () => {
+        commitPosition();
+      });
+
+      prevButton.addEventListener('click', () => step(-1));
+      nextButton.addEventListener('click', () => step(1));
+
+      document.addEventListener('keydown', (event) => {
+        if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+        if (document.activeElement === positionInput) return;
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          step(-1);
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          step(1);
+        }
+      });
+
+      function finishDrag(event, cancelled) {
+        if (!drag || event.pointerId !== drag.id) return;
+        const state = drag;
+        drag = null;
+        try {
+          stage.releasePointerCapture(state.id);
+        } catch (error) {
+          // The pointer may already have been released by the browser.
+        }
+        if (cancelled || !state.horizontal) {
+          resetDragVisual();
+          return;
+        }
+        const dx = event.clientX - state.startX;
+        const elapsed = Math.max(1, performance.now() - state.startTime);
+        const threshold = Math.min(84, Math.max(48, window.innerWidth * 0.12));
+        const flick = Math.abs(dx) > 28 && Math.abs(dx) / elapsed > 0.45;
+        resetDragVisual();
+        if (dx <= -threshold || (dx < 0 && flick)) {
+          step(1);
+        } else if (dx >= threshold || (dx > 0 && flick)) {
+          step(-1);
+        }
+      }
+
+      stage.addEventListener('pointerdown', (event) => {
+        if (count <= 1) return;
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        if (event.target.closest('button, input, a')) return;
+        if (drag !== null) return;
+        drag = {
+          id: event.pointerId,
+          startX: event.clientX,
+          startY: event.clientY,
+          startTime: performance.now(),
+          horizontal: null,
+        };
+        try {
+          stage.setPointerCapture(event.pointerId);
+        } catch (error) {
+          // Pointer capture is an enhancement; dragging still works inside the stage.
+        }
+      });
+
+      stage.addEventListener('pointermove', (event) => {
+        if (!drag || event.pointerId !== drag.id) return;
+        const dx = event.clientX - drag.startX;
+        const dy = event.clientY - drag.startY;
+        if (drag.horizontal === null) {
+          if (Math.abs(dx) < 9 && Math.abs(dy) < 9) return;
+          if (Math.abs(dx) > Math.abs(dy) * 1.15) {
+            drag.horizontal = true;
+            stage.classList.add('is-dragging');
+          } else {
+            drag = null;
+            try {
+              stage.releasePointerCapture(event.pointerId);
+            } catch (error) {
+              // Ignore a pointer that was already released.
+            }
+            return;
+          }
+        }
+        if (!drag.horizontal) return;
+        const limit = Math.max(72, window.innerWidth * 0.38);
+        const offset = Math.max(-limit, Math.min(limit, dx));
+        img.style.transform = 'translate3d(' + offset + 'px, 0, 0)';
+      });
+
+      stage.addEventListener('pointerup', (event) => finishDrag(event, false));
+      stage.addEventListener('pointercancel', (event) => finishDrag(event, true));
+      stage.addEventListener('lostpointercapture', (event) => {
+        if (drag && event.pointerId === drag.id) {
+          drag = null;
+          resetDragVisual();
+        }
+      });
+
+      async function init() {
+        try {
+          const response = await fetch('/api/manifest', {
+            cache: 'no-store',
+            credentials: 'same-origin',
+          });
+          if (response.status === 401) {
+            window.location.reload();
+            return;
+          }
+          if (!response.ok) throw new Error('HTTP ' + response.status);
+          const data = await response.json();
+          if (
+            !data ||
+            !Number.isInteger(data.count) ||
+            data.count < 1 ||
+            !Array.isArray(data.names) ||
+            data.names.length !== data.count
+          ) {
+            throw new Error('Invalid image list');
+          }
+          count = data.count;
+          names = data.names;
+          current = 0;
+          positionInput.disabled = false;
+          syncPosition();
+          render();
+        } catch (error) {
+          spinner.hidden = true;
+          img.classList.add('is-failed');
+          showMessage('Could not load the image list. Reload the page to try again.');
+        }
+      }
+
+      init();
+    })();
+    </script>
+    </body>
+    </html>
+    """
+).lstrip("\n").encode("utf-8")
+
+
+# ---------------------------------------------------------------------------
+# HTTP server
+
+
+class ViewerRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "PNGViewer"
+    sys_version = ""
+
+    def log_message(self, format: str, *args: object) -> None:
+        # Successful image preloads would otherwise flood the terminal.
+        return
+
+    def end_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        super().end_headers()
+
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            pass
+
+    def _send_empty(
+        self, status: int, headers: dict[str, str] | None = None
+    ) -> None:
+        self.send_response(status)
+        if status not in (HTTPStatus.NO_CONTENT, HTTPStatus.NOT_MODIFIED):
+            self.send_header("Content-Length", "0")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+
+    def _send_text(
+        self, status: int, text: str, headers: dict[str, str] | None = None
+    ) -> None:
+        self._send_bytes(
+            status, text.encode("utf-8"), "text/plain; charset=utf-8", headers
+        )
+
+    def _session_token(self) -> str | None:
+        raw_cookie = self.headers.get("Cookie")
+        if not raw_cookie:
+            return None
+        cookie = SimpleCookie()
+        try:
+            cookie.load(raw_cookie)
+        except CookieError:
+            return None
+        morsel = cookie.get(SESSION_COOKIE)
+        return morsel.value if morsel is not None else None
+
+    def _is_authenticated(self) -> bool:
+        return self.server.app.is_authenticated(self._session_token())
+
+    def _require_auth(self) -> bool:
+        if self._is_authenticated():
+            return True
+        self._send_text(
+            HTTPStatus.UNAUTHORIZED,
+            "Authentication required\n",
+            {"Cache-Control": "no-store"},
+        )
+        return False
+
+    def do_GET(self) -> None:
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/":
+            self._handle_index()
+        elif path == "/favicon.ico":
+            self._send_empty(HTTPStatus.NO_CONTENT)
+        elif path == "/api/manifest":
+            if not self._require_auth():
+                return
+            self._send_bytes(
+                HTTPStatus.OK,
+                self.server.app.manifest,
+                "application/json; charset=utf-8",
+                {"Cache-Control": "no-store"},
+            )
+        else:
+            match = IMAGE_PATH_RE.fullmatch(path)
+            if match is None:
+                self._send_text(HTTPStatus.NOT_FOUND, "Not found\n")
+                return
+            if not self._require_auth():
+                return
+            self._handle_image(int(match.group(1)))
+
+    def do_POST(self) -> None:
+        path = urllib.parse.urlsplit(self.path).path
+        if path == "/login":
+            self._handle_login()
+        else:
+            self._send_text(HTTPStatus.NOT_FOUND, "Not found\n")
+
+    def _handle_index(self) -> None:
+        if self._is_authenticated():
+            body = VIEWER_PAGE
+        else:
+            body = login_page()
+        self._send_bytes(
+            HTTPStatus.OK,
+            body,
+            "text/html; charset=utf-8",
+            {"Cache-Control": "no-store"},
+        )
+
+    def _handle_login(self) -> None:
+        raw_length = self.headers.get("Content-Length")
+        try:
+            length = int(raw_length) if raw_length is not None else -1
+        except ValueError:
+            length = -1
+        if length < 0 or length > MAX_LOGIN_BODY_BYTES:
+            self._send_bytes(
+                HTTPStatus.BAD_REQUEST,
+                login_page("Invalid request."),
+                "text/html; charset=utf-8",
+                {"Cache-Control": "no-store"},
+            )
+            return
+
+        body = self.rfile.read(length) if length else b""
+        try:
+            fields = urllib.parse.parse_qs(
+                body.decode("utf-8"), keep_blank_values=True
+            )
+        except UnicodeDecodeError:
+            fields = {}
+        pin = fields.get("pin", [""])[0]
+        result = self.server.app.attempt_login(self.client_address[0], pin)
+
+        if result.ok and result.token is not None:
+            # The session cookie is intentionally not marked Secure: the viewer
+            # uses plain HTTP on the local network.
+            cookie = (
+                f"{SESSION_COOKIE}={result.token}; Path=/; HttpOnly; SameSite=Strict"
+            )
+            self._send_empty(
+                HTTPStatus.SEE_OTHER,
+                {
+                    "Location": "/",
+                    "Set-Cookie": cookie,
+                    "Cache-Control": "no-store",
+                },
+            )
+        elif result.throttled:
+            unit = "second" if result.retry_after == 1 else "seconds"
+            error = f"Too many attempts. Try again in {result.retry_after} {unit}."
+            self._send_bytes(
+                HTTPStatus.TOO_MANY_REQUESTS,
+                login_page(error),
+                "text/html; charset=utf-8",
+                {
+                    "Cache-Control": "no-store",
+                    "Retry-After": str(result.retry_after),
+                },
+            )
+        else:
+            self._send_bytes(
+                HTTPStatus.UNAUTHORIZED,
+                login_page("Incorrect PIN. Try again."),
+                "text/html; charset=utf-8",
+                {"Cache-Control": "no-store"},
+            )
+
+    def _handle_image(self, index: int) -> None:
+        paths = self.server.app.paths
+        if index < 0 or index >= len(paths):
+            self._send_text(HTTPStatus.NOT_FOUND, "Image not found\n")
+            return
+
+        try:
+            file = paths[index].open("rb")
+        except OSError:
+            self._send_text(HTTPStatus.NOT_FOUND, "Image could not be read\n")
+            return
+        try:
+            info = os.fstat(file.fileno())
+        except OSError:
+            file.close()
+            self._send_text(HTTPStatus.NOT_FOUND, "Image could not be read\n")
+            return
+
+        with file:
+            etag = f'"{info.st_size:x}-{info.st_mtime_ns:x}"'
+            if self.headers.get("If-None-Match", "").strip() == etag:
+                self._send_empty(
+                    HTTPStatus.NOT_MODIFIED,
+                    {"ETag": etag, "Cache-Control": "private, no-cache"},
+                )
+                return
+
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(info.st_size))
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("ETag", etag)
+            self.end_headers()
+            remaining = info.st_size
+            try:
+                while remaining > 0:
+                    chunk = file.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
+
+class WebViewerServer(ThreadingHTTPServer):
+    daemon_threads = True
+    # On Windows SO_REUSEADDR can let two servers bind the same port, which
+    # would defeat detecting that the saved port is already in use.
+    allow_reuse_address = os.name != "nt"
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        app: ViewerApp,
+        handler: type[BaseHTTPRequestHandler] = ViewerRequestHandler,
+    ) -> None:
+        self.app = app
+        super().__init__(server_address, handler)
+
+
+@dataclass(frozen=True)
+class BindResult:
+    server: WebViewerServer
+    port: int
+    reused: bool
+    state_saved: bool
+
+
+def bind_viewer_server(
+    app: ViewerApp,
+    host: str = DEFAULT_HOST,
+    preferred_port: int | None = None,
+    state_file: Path | None = None,
+) -> BindResult:
+    """Reuse preferred_port when possible, otherwise bind a fresh free port."""
+    server: WebViewerServer | None = None
+    reused = False
+    if preferred_port is not None and MIN_PORT <= preferred_port <= MAX_PORT:
+        try:
+            server = WebViewerServer((host, preferred_port), app)
+            reused = True
+        except OSError:
+            server = None
+
+    if server is None:
+        server = WebViewerServer((host, 0), app)
+
+    port = server.server_address[1]
+    state_saved = False
+    if not reused and state_file is not None:
+        state_saved = save_saved_port(state_file, port)
+    return BindResult(server, port, reused, state_saved)
+
+
+# ---------------------------------------------------------------------------
+# Startup
+
+
+def is_usable_lan_ipv4(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return (
+        ip.version == 4
+        and not ip.is_loopback
+        and not ip.is_link_local
+        and not ip.is_unspecified
+        and not ip.is_multicast
+    )
+
+
+def lan_ipv4_addresses() -> list[str]:
+    """Return non-loopback IPv4 addresses that may be reachable from a phone."""
+    found: list[str] = []
+
+    def add(address: str) -> None:
+        if is_usable_lan_ipv4(address) and address not in found:
+            found.append(address)
+
+    # Connecting a UDP socket sends no packets, but asks the OS which local
+    # address it would use for the default route.
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("10.255.255.255", 1))
+            add(probe.getsockname()[0])
+    except OSError:
+        pass
+
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
+    return found
+
+
+def startup_message(port: int, pin_setup: PinSetup, config_file: Path) -> str:
+    lines = [f"Web viewer is running on port {port}:", f"  This computer: http://127.0.0.1:{port}/"]
+    addresses = lan_ipv4_addresses()
+    if addresses:
+        for address in addresses:
+            lines.append(f"  Phone / Wi-Fi:  http://{address}:{port}/")
+    else:
+        lines.append(
+            f"  Phone / Wi-Fi:  http://<this-computer's-Wi-Fi-IP>:{port}/ (no LAN address detected)"
+        )
+    lines.append(f"  PIN: configured as web.pin in {config_file}")
+    if pin_setup.generated:
+        if pin_setup.persisted:
+            lines.append("  A new PIN was generated and saved to config.yaml.")
+        else:
+            lines.append(f"  A new PIN was generated for this run: {pin_setup.pin}")
+            lines.append(
+                f"  Could not save it; add web.pin: \"{pin_setup.pin}\" to {config_file}."
+            )
+    lines.append("Press Ctrl+C to stop.")
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="View PNG images in a web browser on this computer and your local network."
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        metavar="path",
+        help=(
+            "PNG file(s) to open, or a single folder of PNG files to browse; "
+            "defaults to default_folder from config.yaml when omitted"
+        ),
+    )
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="do not open the local viewer URL in the default browser",
+    )
+    args = parser.parse_args(argv)
+
+    config_file = config_path()
+    config = load_config(config_file)
+    sort_by = config["sort"]["by"]
+    reverse = config["sort"]["reverse"]
+
+    input_paths = args.paths
+    if not input_paths:
+        default_folder = config.get("default_folder")
+        if not default_folder:
+            parser.error("no path given and no default_folder is configured")
+        input_paths = [default_folder]
+
+    try:
+        if len(input_paths) == 1:
+            paths, _index = collect_folder_images(input_paths[0], sort_by, reverse)
+        else:
+            paths = collect_image_files(input_paths)
+    except ViewerError as exc:
+        parser.error(str(exc))
+
+    pin_setup = ensure_web_pin(config, config_file)
+    app = ViewerApp(paths, pin_setup.pin)
+
+    state_file = state_path()
+    saved_port = load_saved_port(state_file)
+    try:
+        result = bind_viewer_server(app, DEFAULT_HOST, saved_port, state_file)
+    except OSError as exc:
+        print(f"web_viewer.py: cannot start server: {exc}", file=sys.stderr)
+        return 1
+
+    server = result.server
+    if result.reused:
+        print(f"web_viewer.py: using saved port {result.port}.", flush=True)
+    elif saved_port is None:
+        suffix = "and saved it for next time." if result.state_saved else "for this run."
+        print(
+            f"web_viewer.py: selected random port {result.port} {suffix}",
+            flush=True,
+        )
+    else:
+        suffix = "and saved it." if result.state_saved else "(could not save the new port)."
+        print(
+            f"web_viewer.py: saved port {saved_port} is unavailable; "
+            f"switched to {result.port} {suffix}",
+            flush=True,
+        )
+
+    print(startup_message(result.port, pin_setup, config_file), flush=True)
+    if not args.no_browser:
+        try:
+            webbrowser.open(f"http://127.0.0.1:{result.port}/")
+        except Exception as exc:  # pragma: no cover - browser integration is best effort
+            print(f"web_viewer.py: cannot open browser: {exc}", file=sys.stderr)
+
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        print("\nStopped.", flush=True)
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
