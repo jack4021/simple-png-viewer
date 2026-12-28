@@ -16,6 +16,7 @@ saved in web_viewer.json and reused on later launches when still available.
 from __future__ import annotations
 
 import argparse
+import functools
 import html
 import hmac
 import ipaddress
@@ -45,7 +46,7 @@ from viewer import (
     collect_image_files,
     config_path,
     is_valid_web_pin,
-    load_config,
+    load_config_with_status,
     save_config,
 )
 
@@ -58,7 +59,10 @@ GENERATED_PIN_DIGITS = 6
 MAX_LOGIN_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 60.0
 MAX_LOGIN_BODY_BYTES = 1024
-IMAGE_PATH_RE = re.compile(r"/image/([0-9]+)")
+SESSION_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
+MAX_SESSIONS = 128
+REQUEST_TIMEOUT_SECONDS = 30
+IMAGE_PATH_RE = re.compile(r"/image/([0-9]{1,9})")
 CONTENT_SECURITY_POLICY = (
     "default-src 'none'; "
     "img-src 'self' data:; "
@@ -69,6 +73,68 @@ CONTENT_SECURITY_POLICY = (
     "base-uri 'none'; "
     "frame-ancestors 'none'"
 )
+
+
+@functools.lru_cache(maxsize=1)
+def local_host_names() -> frozenset[str]:
+    names = {"localhost"}
+    for getter in (socket.gethostname, socket.getfqdn):
+        try:
+            name = getter().rstrip(".").lower()
+        except OSError:
+            continue
+        if name:
+            names.add(name)
+    return frozenset(names)
+
+
+def hostname_is_allowed(hostname: str) -> bool:
+    """Allow loopback/local host names and IP literals, but not other domains."""
+    name = hostname.rstrip(".").lower()
+    if not name:
+        return False
+    if name in local_host_names():
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
+
+
+def host_header_is_allowed(host_header: str | None) -> bool:
+    if not host_header:
+        return False
+    if any(ch in host_header for ch in "\r\n\t /\\?#@,"):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit("//" + host_header)
+        hostname = parsed.hostname
+        parsed.port
+    except ValueError:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path or parsed.query or parsed.fragment:
+        return False
+    return hostname is not None and hostname_is_allowed(hostname)
+
+
+def origin_is_allowed(origin: str) -> bool:
+    if origin == "null":
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(origin)
+        parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        return False
+    return parsed.hostname is not None and hostname_is_allowed(parsed.hostname)
 
 
 # ---------------------------------------------------------------------------
@@ -135,11 +201,18 @@ class PinSetup:
 
 def generate_web_pin() -> str:
     """Return a random six-digit PIN without a leading zero."""
-    return str(secrets.randbelow(900_000) + 100_000)
+    lowest = 10 ** (GENERATED_PIN_DIGITS - 1)
+    return str(lowest + secrets.randbelow(9 * lowest))
 
 
-def ensure_web_pin(config: dict, config_file: Path) -> PinSetup:
-    """Return the configured PIN, generating and saving one when empty."""
+def ensure_web_pin(
+    config: dict, config_file: Path, allow_save: bool = True
+) -> PinSetup:
+    """Return the configured PIN, generating and saving one when empty.
+
+    When allow_save is False, a generated PIN is returned for this run without
+    rewriting the config file.
+    """
     web = config.get("web")
     if not isinstance(web, dict):
         web = {}
@@ -151,7 +224,7 @@ def ensure_web_pin(config: dict, config_file: Path) -> PinSetup:
 
     pin = generate_web_pin()
     web["pin"] = pin
-    persisted = save_config(config_file, config)
+    persisted = save_config(config_file, config) if allow_save else False
     return PinSetup(pin, generated=True, persisted=persisted)
 
 
@@ -182,7 +255,7 @@ class ViewerApp:
         self.pin = pin
         self._clock = clock
         self._lock = threading.Lock()
-        self._sessions: set[str] = set()
+        self._sessions: dict[str, float] = {}
         self._login_failures: dict[str, list[float]] = {}
         self._manifest = json.dumps(
             {
@@ -196,18 +269,33 @@ class ViewerApp:
     def manifest(self) -> bytes:
         return self._manifest
 
-    def attempt_login(self, client: str, pin: str) -> LoginResult:
-        now = self._clock()
-        with self._lock:
+    def _prune_sessions_locked(self, now: float) -> None:
+        expired = [
+            token
+            for token, last_seen in self._sessions.items()
+            if now - last_seen >= SESSION_IDLE_TIMEOUT_SECONDS
+        ]
+        for token in expired:
+            del self._sessions[token]
+
+    def _prune_login_failures_locked(self, now: float) -> None:
+        for client in list(self._login_failures):
             attempts = [
                 attempt
-                for attempt in self._login_failures.get(client, [])
+                for attempt in self._login_failures[client]
                 if now - attempt < LOGIN_WINDOW_SECONDS
             ]
             if attempts:
                 self._login_failures[client] = attempts
             else:
-                self._login_failures.pop(client, None)
+                del self._login_failures[client]
+
+    def attempt_login(self, client: str, pin: str) -> LoginResult:
+        now = self._clock()
+        with self._lock:
+            self._prune_sessions_locked(now)
+            self._prune_login_failures_locked(now)
+            attempts = self._login_failures.get(client, [])
 
             if len(attempts) >= MAX_LOGIN_FAILURES:
                 retry_after = max(
@@ -218,7 +306,12 @@ class ViewerApp:
             if hmac.compare_digest(pin.encode("utf-8"), self.pin.encode("utf-8")):
                 self._login_failures.pop(client, None)
                 token = secrets.token_urlsafe(32)
-                self._sessions.add(token)
+                if len(self._sessions) >= MAX_SESSIONS:
+                    oldest = min(
+                        self._sessions, key=lambda key: self._sessions[key]
+                    )
+                    del self._sessions[oldest]
+                self._sessions[token] = now
                 return LoginResult(True, False, 0, token)
 
             attempts.append(now)
@@ -233,8 +326,13 @@ class ViewerApp:
     def is_authenticated(self, token: str | None) -> bool:
         if not token:
             return False
+        now = self._clock()
         with self._lock:
-            return token in self._sessions
+            self._prune_sessions_locked(now)
+            if token not in self._sessions:
+                return False
+            self._sessions[token] = now
+            return True
 
 
 # ---------------------------------------------------------------------------
@@ -416,11 +514,29 @@ VIEWER_PAGE = textwrap.dedent(
       .frame { padding-bottom: .35rem; }
     }
     @media (max-width: 420px) {
-      .frame { padding-left: 2.9rem; padding-right: 2.9rem; }
       .nav { width: 2.6rem; height: 2.6rem; }
       .nav-prev { left: .25rem; }
       .nav-next { right: .25rem; }
       .message { max-width: calc(100% - 6.5rem); }
+    }
+    /* Phones and other narrow/touch screens: fill the screen width and scroll
+       vertically when the image is taller than the stage. The arrows float
+       over the image instead of reserving side gutters. */
+    @media (max-width: 640px), (pointer: coarse) and (orientation: portrait) {
+      body { touch-action: manipulation; }
+      .stage { overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; }
+      .frame {
+        position: relative; inset: auto; min-height: 100%;
+        align-items: flex-start; justify-content: flex-start;
+        padding: 0 0 .6rem;
+      }
+      #image { width: 100%; height: auto; max-height: none; margin: auto 0; }
+      /* Double-tap zoom: the image doubles in width and the stage scrolls in
+         both directions. */
+      .stage.is-zoomed { overflow-x: auto; touch-action: pan-x pan-y; }
+      .stage.is-zoomed #image { flex: none; width: 200%; max-width: none; }
+      .nav { position: fixed; top: calc(50% + var(--bar-height) / 2); }
+      .message { position: fixed; top: calc(50% + var(--bar-height) / 2); }
     }
     @media (prefers-reduced-motion: reduce) {
       #image, .nav { transition: none; }
@@ -468,7 +584,40 @@ VIEWER_PAGE = textwrap.dedent(
       let current = 0;
       let loadToken = 0;
       let drag = null;
+      let lastTap = null;
+      let tapStart = null;
+      let zoomRestoreScroll = 0;
       const preloads = new Map();
+      // Must match the @media rule in the stylesheet that switches the stage
+      // to the fit-width, scrollable layout.
+      const MOBILE_QUERY = '(max-width: 640px), (pointer: coarse) and (orientation: portrait)';
+
+      function isMobileLayout() {
+        return window.matchMedia(MOBILE_QUERY).matches;
+      }
+
+      function toggleZoom(clientX, clientY) {
+        if (!isMobileLayout() || img.naturalWidth === 0) return;
+        if (stage.classList.contains('is-zoomed')) {
+          stage.classList.remove('is-zoomed');
+          stage.scrollLeft = 0;
+          stage.scrollTop = zoomRestoreScroll;
+          return;
+        }
+        const rect = img.getBoundingClientRect();
+        const stageRect = stage.getBoundingClientRect();
+        const fx = rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
+        const fy = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+        zoomRestoreScroll = stage.scrollTop;
+        stage.classList.add('is-zoomed');
+        // Keep the tapped point under the finger: recompute after the width
+        // change has been laid out, then set the scroll offsets.
+        const zoomed = img.getBoundingClientRect();
+        const contentX = zoomed.left - stageRect.left + stage.scrollLeft;
+        const contentY = zoomed.top - stageRect.top + stage.scrollTop;
+        stage.scrollLeft = contentX + fx * zoomed.width - (clientX - stageRect.left);
+        stage.scrollTop = contentY + fy * zoomed.height - (clientY - stageRect.top);
+      }
 
       function mod(value, modulus) {
         return ((value % modulus) + modulus) % modulus;
@@ -541,6 +690,9 @@ VIEWER_PAGE = textwrap.dedent(
         const index = current;
         const name = names[index] || ('Image ' + (index + 1));
         resetDragVisual();
+        stage.classList.remove('is-zoomed');
+        stage.scrollLeft = 0;
+        stage.scrollTop = 0;
         hideMessage();
         img.alt = name;
         img.classList.remove('is-failed');
@@ -668,6 +820,7 @@ VIEWER_PAGE = textwrap.dedent(
 
       stage.addEventListener('pointerdown', (event) => {
         if (count <= 1) return;
+        if (stage.classList.contains('is-zoomed')) return;
         if (event.pointerType === 'mouse' && event.button !== 0) return;
         if (event.target.closest('button, input, a')) return;
         if (drag !== null) return;
@@ -717,6 +870,37 @@ VIEWER_PAGE = textwrap.dedent(
           drag = null;
           resetDragVisual();
         }
+      });
+
+      // Double-tap toggles the zoom on the fit-width mobile layout.
+      stage.addEventListener('pointerdown', (event) => {
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        if (event.target.closest('button, input, a')) return;
+        tapStart = { id: event.pointerId, x: event.clientX, y: event.clientY, time: performance.now() };
+      });
+
+      stage.addEventListener('pointerup', (event) => {
+        if (!tapStart || event.pointerId !== tapStart.id) return;
+        const start = tapStart;
+        tapStart = null;
+        const elapsed = performance.now() - start.time;
+        const moved = Math.hypot(event.clientX - start.x, event.clientY - start.y);
+        if (moved > 12 || elapsed > 400 || !isMobileLayout()) {
+          lastTap = null;
+          return;
+        }
+        const now = performance.now();
+        if (lastTap && now - lastTap.time < 350 && Math.hypot(start.x - lastTap.x, start.y - lastTap.y) < 40) {
+          lastTap = null;
+          toggleZoom(start.x, start.y);
+        } else {
+          lastTap = { time: now, x: start.x, y: start.y };
+        }
+      });
+
+      stage.addEventListener('pointercancel', () => {
+        tapStart = null;
+        lastTap = null;
       });
 
       async function init() {
@@ -770,10 +954,19 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "PNGViewer"
     sys_version = ""
+    timeout = REQUEST_TIMEOUT_SECONDS
 
     def log_message(self, format: str, *args: object) -> None:
-        # Successful image preloads would otherwise flood the terminal.
-        return
+        # Normal requests (especially image preloads) would flood the
+        # terminal, but keep errors and failed logins visible.
+        if format == '"%s" %s %s' and len(args) >= 2:
+            try:
+                status = int(args[1])
+            except (TypeError, ValueError):
+                status = None
+            if status is not None and status < 400:
+                return
+        super().log_message(format, *args)
 
     def end_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -829,6 +1022,24 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         morsel = cookie.get(SESSION_COOKIE)
         return morsel.value if morsel is not None else None
 
+    def _host_valid(self) -> bool:
+        hosts = self.headers.get_all("Host") or []
+        return len(hosts) == 1 and host_header_is_allowed(hosts[0])
+
+    def _origin_valid(self) -> bool:
+        origins = self.headers.get_all("Origin") or []
+        return not origins or (
+            len(origins) == 1 and origin_is_allowed(origins[0])
+        )
+
+    def _reject_request(self, status: int, message: str) -> None:
+        self.close_connection = True
+        self._send_text(
+            status,
+            message + "\n",
+            {"Connection": "close", "Cache-Control": "no-store"},
+        )
+
     def _is_authenticated(self) -> bool:
         return self.server.app.is_authenticated(self._session_token())
 
@@ -843,6 +1054,9 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         return False
 
     def do_GET(self) -> None:
+        if not self._host_valid():
+            self._reject_request(HTTPStatus.BAD_REQUEST, "Invalid Host header")
+            return
         path = urllib.parse.urlsplit(self.path).path
         if path == "/":
             self._handle_index()
@@ -867,11 +1081,19 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             self._handle_image(int(match.group(1)))
 
     def do_POST(self) -> None:
+        if not self._host_valid():
+            self._reject_request(HTTPStatus.BAD_REQUEST, "Invalid Host header")
+            return
+        if not self._origin_valid():
+            self._reject_request(
+                HTTPStatus.FORBIDDEN, "Cross-origin request rejected"
+            )
+            return
         path = urllib.parse.urlsplit(self.path).path
         if path == "/login":
             self._handle_login()
         else:
-            self._send_text(HTTPStatus.NOT_FOUND, "Not found\n")
+            self._reject_request(HTTPStatus.NOT_FOUND, "Not found")
 
     def _handle_index(self) -> None:
         if self._is_authenticated():
@@ -886,21 +1108,32 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_login(self) -> None:
-        raw_length = self.headers.get("Content-Length")
-        try:
-            length = int(raw_length) if raw_length is not None else -1
-        except ValueError:
-            length = -1
+        raw_lengths = self.headers.get_all("Content-Length") or []
+        length = -1
+        if len(raw_lengths) == 1:
+            raw_length = raw_lengths[0].strip()
+            if raw_length.isascii() and raw_length.isdigit():
+                length = int(raw_length)
         if length < 0 or length > MAX_LOGIN_BODY_BYTES:
+            self.close_connection = True
             self._send_bytes(
                 HTTPStatus.BAD_REQUEST,
                 login_page("Invalid request."),
                 "text/html; charset=utf-8",
-                {"Cache-Control": "no-store"},
+                {"Cache-Control": "no-store", "Connection": "close"},
             )
             return
 
         body = self.rfile.read(length) if length else b""
+        if len(body) != length:
+            self.close_connection = True
+            self._send_bytes(
+                HTTPStatus.BAD_REQUEST,
+                login_page("Invalid request."),
+                "text/html; charset=utf-8",
+                {"Cache-Control": "no-store", "Connection": "close"},
+            )
+            return
         try:
             fields = urllib.parse.parse_qs(
                 body.decode("utf-8"), keep_blank_values=True
@@ -965,6 +1198,10 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         with file:
             etag = f'"{info.st_size:x}-{info.st_mtime_ns:x}"'
             if self.headers.get("If-None-Match", "").strip() == etag:
+                # Close the handle before sending: the `with` block only exits
+                # after the response is on the wire, and until then Windows
+                # keeps the file locked (which races with deleting the image).
+                file.close()
                 self._send_empty(
                     HTTPStatus.NOT_MODIFIED,
                     {"ETag": etag, "Cache-Control": "private, no-cache"},
@@ -986,7 +1223,11 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-                pass
+                self.close_connection = True
+            if remaining > 0:
+                # The file shrank after fstat(); closing avoids leaving a
+                # Content-Length mismatch on a reusable HTTP/1.1 connection.
+                self.close_connection = True
 
 
 class WebViewerServer(ThreadingHTTPServer):
@@ -1003,6 +1244,16 @@ class WebViewerServer(ThreadingHTTPServer):
     ) -> None:
         self.app = app
         super().__init__(server_address, handler)
+
+    def handle_error(self, request: object, client_address: object) -> None:
+        # Browsers and phones routinely drop connections mid-request (closing
+        # the page, navigating between images, or a Wi-Fi hiccup). Those show
+        # up as ConnectionError subclasses such as ConnectionResetError
+        # (WinError 10054) and are not server failures, so don't dump a
+        # traceback for them.
+        if isinstance(sys.exc_info()[1], ConnectionError):
+            return
+        super().handle_error(request, client_address)
 
 
 @dataclass(frozen=True)
@@ -1126,7 +1377,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     config_file = config_path()
-    config = load_config(config_file)
+    config, config_can_be_saved = load_config_with_status(config_file)
     sort_by = config["sort"]["by"]
     reverse = config["sort"]["reverse"]
 
@@ -1145,7 +1396,9 @@ def main(argv: list[str] | None = None) -> int:
     except ViewerError as exc:
         parser.error(str(exc))
 
-    pin_setup = ensure_web_pin(config, config_file)
+    pin_setup = ensure_web_pin(
+        config, config_file, allow_save=config_can_be_saved
+    )
     app = ViewerApp(paths, pin_setup.pin)
 
     state_file = state_path()

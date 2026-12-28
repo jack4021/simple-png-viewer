@@ -115,25 +115,35 @@ def load_config(path: Path) -> dict:
     Unknown keys are kept so that a config written by a newer version is not
     discarded when this version saves a menu change.
     """
+    return load_config_with_status(path)[0]
+
+
+def load_config_with_status(path: Path) -> tuple[dict, bool]:
+    """Load settings and report whether the existing file can be rewritten.
+
+    The second value is False when an existing config file could not be read
+    or parsed as a mapping. Callers that save settings can then avoid
+    replacing a damaged file with defaults.
+    """
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        return default_config()
+        return default_config(), True
     except (OSError, UnicodeError) as exc:
         print(f"viewer.py: cannot read config {path}: {exc}", file=sys.stderr)
-        return default_config()
+        return default_config(), False
 
     try:
         data = yaml.safe_load(text)
     except yaml.YAMLError as exc:
         print(f"viewer.py: ignoring invalid config {path}: {exc}", file=sys.stderr)
-        return default_config()
+        return default_config(), False
 
     if data is None:
-        return default_config()
+        return default_config(), True
     if not isinstance(data, dict):
         print(f"viewer.py: ignoring invalid config {path}: expected a mapping", file=sys.stderr)
-        return default_config()
+        return default_config(), False
 
     config = data
     default_folder = config.get("default_folder")
@@ -227,7 +237,7 @@ def load_config(path: Path) -> dict:
         )
         web["pin"] = DEFAULT_WEB_PIN
 
-    return config
+    return config, True
 
 
 def save_config(path: Path, config: dict) -> bool:

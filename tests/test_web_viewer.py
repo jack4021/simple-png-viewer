@@ -11,13 +11,24 @@ import unittest
 import urllib.parse
 from contextlib import redirect_stderr
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from viewer import default_config, load_config, save_config
+from viewer import (
+    default_config,
+    load_config,
+    load_config_with_status,
+    save_config,
+)
 from web_viewer import (
+    LOGIN_WINDOW_SECONDS,
     MAX_LOGIN_FAILURES,
+    MAX_SESSIONS,
+    REQUEST_TIMEOUT_SECONDS,
     SESSION_COOKIE,
+    SESSION_IDLE_TIMEOUT_SECONDS,
     ViewerApp,
+    ViewerRequestHandler,
     WebViewerServer,
     bind_viewer_server,
     ensure_web_pin,
@@ -260,6 +271,225 @@ class AuthenticationTests(ServerTestCase):
         self.assertIn(b"&lt;script&gt;alert(1)&lt;/script&gt;", page)
         self.assertNotIn(b"<script>alert(1)</script>", page)
 
+    def test_oversized_image_index_is_not_found(self) -> None:
+        self.start_server()
+        _status, _headers, cookie = self.login()
+        auth = {"Cookie": cookie}
+
+        for digits in ("9" * 10, "9" * 5000):
+            with self.subTest(digits=len(digits)):
+                with redirect_stderr(io.StringIO()):
+                    status, _headers, _body = self.request(
+                        "GET", "/image/" + digits, headers=auth
+                    )
+                self.assertEqual(status, 404)
+
+    def test_oversized_login_body_is_rejected_and_closes_connection(self) -> None:
+        self.start_server()
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            connection.request(
+                "POST",
+                "/login",
+                body="pin=246810&pad=" + "x" * 2000,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            response = connection.getresponse()
+            response.read()
+            self.assertEqual(response.status, 400)
+            self.assertTrue(response.will_close)
+        finally:
+            connection.close()
+
+    def test_malformed_content_length_is_rejected(self) -> None:
+        self.start_server()
+        status, headers, _body = self.request(
+            "POST",
+            "/login",
+            body=b"pin=246810",
+            headers={
+                "Content-Length": "1_0",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(headers.get("Connection"), "close")
+
+    def test_unknown_post_closes_connection_with_body(self) -> None:
+        self.start_server()
+        status, headers, _body = self.request(
+            "POST", "/unknown", body=b"unread-body"
+        )
+        self.assertEqual(status, 404)
+        self.assertEqual(headers.get("Connection"), "close")
+
+    def test_short_image_read_closes_connection(self) -> None:
+        paths = self.make_paths(("one.png",))
+        self.start_server(paths)
+        _status, _headers, cookie = self.login()
+        fake_info = SimpleNamespace(st_size=111, st_mtime_ns=1)
+        with patch("web_viewer.os.fstat", return_value=fake_info):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.sendall(
+                    (
+                        "GET /image/0 HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{self.port}\r\n"
+                        f"Cookie: {cookie}\r\n"
+                        "Connection: keep-alive\r\n"
+                        "\r\n"
+                    ).encode("ascii")
+                )
+                chunks = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+        response = b"".join(chunks)
+        self.assertTrue(response.startswith(b"HTTP/1.1 200"))
+        self.assertIn(b"Content-Length: 111", response)
+        self.assertTrue(response.endswith(b"png-bytes-0"))
+
+
+class RequestValidationTests(ServerTestCase):
+    def test_foreign_host_header_is_rejected(self) -> None:
+        self.start_server()
+
+        status, headers, body = self.request(
+            "GET", "/", headers={"Host": "evil.example"}
+        )
+
+        self.assertEqual(status, 400)
+        self.assertEqual(headers.get("Connection"), "close")
+        self.assertIn(b"Invalid Host header", body)
+
+    def test_local_and_ip_host_headers_are_accepted(self) -> None:
+        self.start_server()
+
+        for host in (
+            "127.0.0.1",
+            f"127.0.0.1:{self.port}",
+            "localhost",
+            f"localhost:{self.port}",
+        ):
+            with self.subTest(host=host):
+                status, _headers, _body = self.request(
+                    "GET", "/", headers={"Host": host}
+                )
+                self.assertEqual(status, 200)
+
+    def test_cross_origin_login_is_rejected(self) -> None:
+        self.start_server()
+        body = urllib.parse.urlencode({"pin": self.PIN})
+
+        for origin in ("http://evil.example", "null"):
+            with self.subTest(origin=origin):
+                status, headers, _body = self.request(
+                    "POST",
+                    "/login",
+                    body=body,
+                    headers={
+                        "Content-Type": "application/x-www-form-urlencoded",
+                        "Origin": origin,
+                    },
+                )
+                self.assertEqual(status, 403)
+                self.assertIsNone(headers.get("Set-Cookie"))
+
+        status, headers, _body = self.request(
+            "POST",
+            "/login",
+            body=body,
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Origin": f"http://127.0.0.1:{self.port}",
+            },
+        )
+        self.assertEqual(status, 303)
+        self.assertIn(f"{SESSION_COOKIE}=", headers.get("Set-Cookie", ""))
+
+    def test_handler_has_request_timeout(self) -> None:
+        self.assertEqual(ViewerRequestHandler.timeout, REQUEST_TIMEOUT_SECONDS)
+
+
+class ViewerStateTests(unittest.TestCase):
+    def test_idle_sessions_expire_and_are_pruned(self) -> None:
+        clock = FakeClock()
+        app = ViewerApp([Path("one.png")], "123456", clock)
+        result = app.attempt_login("192.0.2.1", "123456")
+        self.assertTrue(result.ok)
+        token = result.token
+        self.assertIsNotNone(token)
+        self.assertTrue(app.is_authenticated(token))
+
+        clock.advance(SESSION_IDLE_TIMEOUT_SECONDS - 1)
+        self.assertTrue(app.is_authenticated(token))
+        clock.advance(SESSION_IDLE_TIMEOUT_SECONDS + 1)
+        self.assertFalse(app.is_authenticated(token))
+        self.assertEqual(len(app._sessions), 0)
+
+    def test_stale_login_failures_are_pruned_for_other_clients(self) -> None:
+        clock = FakeClock()
+        app = ViewerApp([Path("one.png")], "123456", clock)
+        app.attempt_login("192.0.2.1", "000000")
+        self.assertIn("192.0.2.1", app._login_failures)
+
+        clock.advance(LOGIN_WINDOW_SECONDS + 1)
+        app.attempt_login("192.0.2.2", "000000")
+        self.assertNotIn("192.0.2.1", app._login_failures)
+
+    def test_session_count_is_capped(self) -> None:
+        app = ViewerApp([Path("one.png")], "123456")
+        tokens = []
+        for _ in range(200):
+            result = app.attempt_login("192.0.2.1", "123456")
+            self.assertTrue(result.ok)
+            tokens.append(result.token)
+
+        self.assertLessEqual(len(app._sessions), MAX_SESSIONS)
+        self.assertFalse(app.is_authenticated(tokens[0]))
+        self.assertTrue(app.is_authenticated(tokens[-1]))
+
+
+class ConnectionErrorReportingTests(ServerTestCase):
+    def test_dropped_client_connections_are_not_logged(self) -> None:
+        server, _app = self.start_server()
+
+        for error_type in (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+            with self.subTest(error=error_type.__name__):
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    try:
+                        raise error_type(10054, "connection dropped")
+                    except ConnectionError:
+                        server.handle_error(None, ("127.0.0.1", 12345))
+                self.assertEqual(stderr.getvalue(), "")
+
+    def test_other_server_errors_are_still_logged(self) -> None:
+        server, _app = self.start_server()
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError:
+                server.handle_error(None, ("127.0.0.1", 12345))
+
+        self.assertIn("RuntimeError: boom", stderr.getvalue())
+
+    def test_successful_requests_are_not_logged_but_errors_are(self) -> None:
+        self.start_server(self.make_paths(("one.png",)))
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            status, _headers, _body = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertEqual(stderr.getvalue(), "")
+
+        with redirect_stderr(stderr):
+            status, _headers, _body = self.request("GET", "/missing")
+        self.assertEqual(status, 404)
+        self.assertIn("GET /missing", stderr.getvalue())
+
 
 class PinSetupTests(unittest.TestCase):
     def test_existing_pin_is_used_without_saving(self) -> None:
@@ -312,6 +542,21 @@ class PinSetupTests(unittest.TestCase):
     def test_generated_pins_are_six_digits_without_a_leading_zero(self) -> None:
         for _ in range(20):
             self.assertRegex(generate_web_pin(), r"^[1-9][0-9]{5}$")
+
+    def test_malformed_config_is_not_overwritten_when_generating_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config_file = Path(directory) / "config.yaml"
+            original = "web: [unclosed\n"
+            config_file.write_text(original, encoding="utf-8")
+            with redirect_stderr(io.StringIO()):
+                config, can_save = load_config_with_status(config_file)
+
+            self.assertFalse(can_save)
+            setup = ensure_web_pin(config, config_file, allow_save=can_save)
+
+            self.assertTrue(setup.generated)
+            self.assertFalse(setup.persisted)
+            self.assertEqual(config_file.read_text(encoding="utf-8"), original)
 
 
 class PortStateTests(unittest.TestCase):

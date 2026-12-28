@@ -138,7 +138,9 @@ If `web.pin` is empty or missing, `web_viewer.py` generates a 6-digit PIN and
 saves it to `config.yaml`. The PIN is checked on the server and is never put
 in a URL. Five wrong attempts from the same device within a minute temporarily
 block further attempts. A successful login sets a session cookie that lasts
-until the browser closes or the server restarts.
+until the browser closes or the server restarts, and expires after 24 hours
+without activity. The server only accepts requests whose `Host` header is a
+local hostname or an IP address, and rejects cross-origin login requests.
 
 The connection is plain HTTP, not HTTPS, so use it only on a network you trust.
 Anyone on that network who knows the PIN can view the listed images while the
@@ -154,6 +156,13 @@ server is running.
 - The browser displays the original PNG files directly. The previous and next
   images are preloaded, and a missing or unreadable file shows an error message
   without breaking navigation.
+- On phones and other narrow or touch screens, the image is scaled to fill the
+  screen width and scrolls vertically when it is taller than the screen; the
+  arrows float over the image instead of reserving side gutters.
+- Double-tap the image on those screens to zoom to 2x around the tapped point
+  and drag to pan around it; double-tap again to return to the full-width view.
+  The arrows and the position box keep working while zoomed, and moving to
+  another image resets the zoom.
 
 ## Controls
 
@@ -237,7 +246,9 @@ This project is licensed under the [MIT License](LICENSE).
 
 - PNG files only; other image formats are rejected.
 - One folder at a time, with no recursive browsing.
-- Images are scaled down or up to fit the window; there is no pan/zoom.
+- In the desktop viewer, images are scaled down or up to fit the window; there
+  is no pan/zoom. (The web viewer supports double-tap zoom and panning on
+  phones.)
 - The folder listing is captured at startup, so adding, removing, or renaming
   files requires restarting the viewer. Edits to an already listed PNG are
   loaded the next time it is shown.
