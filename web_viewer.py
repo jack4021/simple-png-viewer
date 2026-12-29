@@ -583,6 +583,7 @@ VIEWER_PAGE = textwrap.dedent(
     #image.is-loading { opacity: .28; }
     #image.is-failed { opacity: 0; }
     .stage.is-dragging #image { transition: none; }
+    .stage.is-hover-zoomed #image { transform: scale(2); }
     .spinner {
       position: absolute; left: 50%; top: 50%; width: 2.25rem; height: 2.25rem;
       margin: -1.125rem 0 0 -1.125rem;
@@ -711,6 +712,68 @@ VIEWER_PAGE = textwrap.dedent(
 
       function isMobileLayout() {
         return window.matchMedia(MOBILE_QUERY).matches;
+      }
+
+      function clearHoverZoom() {
+        stage.classList.remove('is-hover-zoomed');
+      }
+
+      function imageContentRect() {
+        // Layout offsets are not affected by the image's CSS transform, so this
+        // stays correct while the image is zoomed or zooming back out.
+        const parent = img.offsetParent;
+        if (!parent) return null;
+        const parentRect = parent.getBoundingClientRect();
+        const left = parentRect.left + parent.clientLeft + img.offsetLeft;
+        const top = parentRect.top + parent.clientTop + img.offsetTop;
+        const width = img.offsetWidth;
+        const height = img.offsetHeight;
+        const nw = img.naturalWidth;
+        const nh = img.naturalHeight;
+        if (nw <= 0 || nh <= 0 || width <= 0 || height <= 0) return null;
+        // object-fit: contain draws the image centred inside the element box.
+        const scale = Math.min(width / nw, height / nh);
+        const contentWidth = nw * scale;
+        const contentHeight = nh * scale;
+        const contentLeft = left + (width - contentWidth) / 2;
+        const contentTop = top + (height - contentHeight) / 2;
+        return {
+          baseLeft: left,
+          baseTop: top,
+          left: contentLeft,
+          top: contentTop,
+          right: contentLeft + contentWidth,
+          bottom: contentTop + contentHeight,
+        };
+      }
+
+      function updateHoverZoom(event) {
+        if (event.pointerType !== 'mouse' || isMobileLayout()) {
+          clearHoverZoom();
+          return;
+        }
+        if (drag !== null) return;
+        if (event.target.closest && event.target.closest('button, input, a')) {
+          clearHoverZoom();
+          return;
+        }
+        if (img.classList.contains('is-loading') || img.classList.contains('is-failed')) {
+          clearHoverZoom();
+          return;
+        }
+        const content = imageContentRect();
+        if (!content) {
+          clearHoverZoom();
+          return;
+        }
+        const x = event.clientX;
+        const y = event.clientY;
+        if (x < content.left || x > content.right || y < content.top || y > content.bottom) {
+          clearHoverZoom();
+          return;
+        }
+        img.style.transformOrigin = (x - content.baseLeft) + 'px ' + (y - content.baseTop) + 'px';
+        stage.classList.add('is-hover-zoomed');
       }
 
       function toggleZoom(clientX, clientY) {
@@ -864,6 +927,7 @@ VIEWER_PAGE = textwrap.dedent(
         const index = current;
         const name = names[index] || ('Image ' + (index + 1));
         resetDragVisual();
+        clearHoverZoom();
         stage.classList.remove('is-zoomed');
         stage.scrollLeft = 0;
         stage.scrollTop = 0;
@@ -1029,6 +1093,7 @@ VIEWER_PAGE = textwrap.dedent(
           if (Math.abs(dx) < 9 && Math.abs(dy) < 9) return;
           if (Math.abs(dx) > Math.abs(dy) * 1.15) {
             drag.horizontal = true;
+            clearHoverZoom();
             stage.classList.add('is-dragging');
           } else {
             drag = null;
@@ -1054,6 +1119,12 @@ VIEWER_PAGE = textwrap.dedent(
           resetDragVisual();
         }
       });
+
+      // On larger screens, hovering over the image zooms to 200% around the
+      // cursor; moving the cursor pans the zoomed image with it.
+      stage.addEventListener('pointermove', updateHoverZoom);
+      stage.addEventListener('pointerleave', clearHoverZoom);
+      stage.addEventListener('pointercancel', clearHoverZoom);
 
       // Double-tap toggles the zoom on the fit-width mobile layout.
       stage.addEventListener('pointerdown', (event) => {
@@ -1086,7 +1157,11 @@ VIEWER_PAGE = textwrap.dedent(
         lastTap = null;
       });
 
-      window.addEventListener('resize', placeNameBadge);
+      window.addEventListener('resize', () => {
+        clearHoverZoom();
+        placeNameBadge();
+      });
+      window.addEventListener('blur', clearHoverZoom);
 
       async function init() {
         try {

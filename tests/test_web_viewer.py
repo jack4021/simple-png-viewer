@@ -200,6 +200,8 @@ class AuthenticationTests(ServerTestCase):
         self.assertIn(b'id="prev"', body)
         self.assertIn(b'id="next"', body)
         self.assertIn(b"pointerdown", body)
+        self.assertIn(b"is-hover-zoomed", body)
+        self.assertIn(b"function updateHoverZoom(event)", body)
         self.assertIn(b"async function sessionExpired()", body)
         self.assertIn(b"const expired = await sessionExpired();", body)
         self.assertNotIn(b'<form action="/login"', body)

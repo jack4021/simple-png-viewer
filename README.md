@@ -168,6 +168,9 @@ rejects such HTTPS attempts and logs them at most once per minute per device.
   and drag to pan around it; double-tap again to return to the full-width view.
   The arrows and the position box keep working while zoomed, and moving to
   another image resets the zoom.
+- On larger screens with a mouse, hovering over the image zooms it to 200%
+  around the cursor; moving the cursor pans the zoomed image with it. Moving
+  off the image returns to the normal view.
 - When a PNG has a `character` text chunk (the generated portraits do), its
   value is shown as a small label in the top-left corner of the image. Images
   without that chunk, or with an unusable value, show no label.
@@ -256,7 +259,7 @@ This project is licensed under the [MIT License](LICENSE).
 - One folder at a time, with no recursive browsing.
 - In the desktop viewer, images are scaled down or up to fit the window; there
   is no pan/zoom. (The web viewer supports double-tap zoom and panning on
-  phones.)
+  phones, and hover zoom on larger screens.)
 - The folder listing is captured at startup, so adding, removing, or renaming
   files requires restarting the viewer. Edits to an already listed PNG are
   loaded the next time it is shown.
