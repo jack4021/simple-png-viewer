@@ -582,7 +582,7 @@ VIEWER_PAGE = textwrap.dedent(
     }
     #image.is-loading { opacity: .28; }
     #image.is-failed { opacity: 0; }
-    .stage.is-dragging #image { transition: none; }
+    .stage.is-dragging #image, .stage.is-zooming #image { transition: none; }
     .stage.is-hover-zoomed #image { transform: scale(2); }
     .spinner {
       position: absolute; left: 50%; top: 50%; width: 2.25rem; height: 2.25rem;
@@ -705,10 +705,13 @@ VIEWER_PAGE = textwrap.dedent(
       let lastTap = null;
       let tapStart = null;
       let zoomRestoreScroll = 0;
+      let zoomAnimation = null;
       const preloads = new Map();
       // Must match the @media rule in the stylesheet that switches the stage
       // to the fit-width, scrollable layout.
       const MOBILE_QUERY = '(max-width: 640px), (pointer: coarse) and (orientation: portrait)';
+      const ZOOM_DURATION_MS = 220;
+      const ZOOM_EASING = 'cubic-bezier(0.22, 0.61, 0.36, 1)';
 
       function isMobileLayout() {
         return window.matchMedia(MOBILE_QUERY).matches;
@@ -716,6 +719,90 @@ VIEWER_PAGE = textwrap.dedent(
 
       function clearHoverZoom() {
         stage.classList.remove('is-hover-zoomed');
+      }
+
+      function prefersReducedMotion() {
+        return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      }
+
+      function cancelZoomAnimation() {
+        const state = zoomAnimation;
+        if (!state) return;
+        zoomAnimation = null;
+        if (state.frame) window.cancelAnimationFrame(state.frame);
+        if (state.timer) window.clearTimeout(state.timer);
+        state.animation.onfinish = null;
+        try {
+          state.animation.cancel();
+        } catch (error) {
+          // Ignore an animation the browser already finished or cancelled.
+        }
+        stage.classList.remove('is-zooming');
+        img.style.transformOrigin = '';
+        img.style.transform = '';
+      }
+
+      function startZoomAnimation(scale, originX, originY) {
+        // The final layout and scroll position are already in place. Scale
+        // the image from its previous visual size around the matching point,
+        // then animate back to its natural size so the change is smooth.
+        img.style.transform = '';
+        img.style.transformOrigin = originX + 'px ' + originY + 'px';
+        if (prefersReducedMotion() || typeof img.animate !== 'function') {
+          img.style.transformOrigin = '';
+          placeNameBadge();
+          return;
+        }
+        stage.classList.add('is-zooming');
+        const animation = img.animate(
+          [
+            { transform: 'scale(' + scale + ')' },
+            { transform: 'scale(1)' },
+          ],
+          { duration: ZOOM_DURATION_MS, easing: ZOOM_EASING }
+        );
+        const state = { animation, frame: 0, timer: 0 };
+        zoomAnimation = state;
+        const finish = () => {
+          if (zoomAnimation !== state) return;
+          zoomAnimation = null;
+          if (state.frame) window.cancelAnimationFrame(state.frame);
+          if (state.timer) window.clearTimeout(state.timer);
+          animation.onfinish = null;
+          try {
+            animation.cancel();
+          } catch (error) {
+            // Ignore an animation the browser already finished or cancelled.
+          }
+          stage.classList.remove('is-zooming');
+          img.style.transformOrigin = '';
+          placeNameBadge();
+        };
+        const trackBadge = () => {
+          if (zoomAnimation !== state) return;
+          placeNameBadge();
+          state.frame = window.requestAnimationFrame(trackBadge);
+        };
+        state.frame = window.requestAnimationFrame(trackBadge);
+        animation.onfinish = finish;
+        // Also finish on a timer in case animation events are throttled.
+        state.timer = window.setTimeout(finish, ZOOM_DURATION_MS + 120);
+        placeNameBadge();
+      }
+
+      function animateZoomChange(oldRect, finalRect) {
+        const scale = finalRect.width > 0 ? oldRect.width / finalRect.width : 1;
+        if (!(scale > 0) || Math.abs(scale - 1) < 0.001) {
+          placeNameBadge();
+          return;
+        }
+        // Choose the transform origin that makes the scaled final layout
+        // exactly cover the previous visual rectangle.
+        startZoomAnimation(
+          scale,
+          (oldRect.left - finalRect.left) / (1 - scale),
+          (oldRect.top - finalRect.top) / (1 - scale)
+        );
       }
 
       function imageContentRect() {
@@ -778,17 +865,19 @@ VIEWER_PAGE = textwrap.dedent(
 
       function toggleZoom(clientX, clientY) {
         if (!isMobileLayout() || img.naturalWidth === 0) return;
+        if (zoomAnimation) return;
         if (stage.classList.contains('is-zoomed')) {
+          const oldRect = img.getBoundingClientRect();
           stage.classList.remove('is-zoomed');
           stage.scrollLeft = 0;
           stage.scrollTop = zoomRestoreScroll;
-          placeNameBadge();
+          animateZoomChange(oldRect, img.getBoundingClientRect());
           return;
         }
-        const rect = img.getBoundingClientRect();
+        const oldRect = img.getBoundingClientRect();
         const stageRect = stage.getBoundingClientRect();
-        const fx = rect.width > 0 ? (clientX - rect.left) / rect.width : 0.5;
-        const fy = rect.height > 0 ? (clientY - rect.top) / rect.height : 0.5;
+        const fx = oldRect.width > 0 ? (clientX - oldRect.left) / oldRect.width : 0.5;
+        const fy = oldRect.height > 0 ? (clientY - oldRect.top) / oldRect.height : 0.5;
         zoomRestoreScroll = stage.scrollTop;
         stage.classList.add('is-zoomed');
         // Keep the tapped point under the finger: recompute after the width
@@ -798,7 +887,7 @@ VIEWER_PAGE = textwrap.dedent(
         const contentY = zoomed.top - stageRect.top + stage.scrollTop;
         stage.scrollLeft = contentX + fx * zoomed.width - (clientX - stageRect.left);
         stage.scrollTop = contentY + fy * zoomed.height - (clientY - stageRect.top);
-        placeNameBadge();
+        animateZoomChange(oldRect, img.getBoundingClientRect());
       }
 
       function mod(value, modulus) {
@@ -880,6 +969,7 @@ VIEWER_PAGE = textwrap.dedent(
 
       function resetDragVisual() {
         stage.classList.remove('is-dragging');
+        cancelZoomAnimation();
         img.style.transform = '';
       }
 
@@ -1067,6 +1157,7 @@ VIEWER_PAGE = textwrap.dedent(
 
       stage.addEventListener('pointerdown', (event) => {
         if (count <= 1) return;
+        if (zoomAnimation) return;
         if (stage.classList.contains('is-zoomed')) return;
         if (event.pointerType === 'mouse' && event.button !== 0) return;
         if (event.target.closest('button, input, a')) return;
@@ -1128,6 +1219,7 @@ VIEWER_PAGE = textwrap.dedent(
 
       // Double-tap toggles the zoom on the fit-width mobile layout.
       stage.addEventListener('pointerdown', (event) => {
+        if (zoomAnimation) return;
         if (event.pointerType === 'mouse' && event.button !== 0) return;
         if (event.target.closest('button, input, a')) return;
         tapStart = { id: event.pointerId, x: event.clientX, y: event.clientY, time: performance.now() };
@@ -1159,6 +1251,7 @@ VIEWER_PAGE = textwrap.dedent(
 
       window.addEventListener('resize', () => {
         clearHoverZoom();
+        cancelZoomAnimation();
         placeNameBadge();
       });
       window.addEventListener('blur', clearHoverZoom);

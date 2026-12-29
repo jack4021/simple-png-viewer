@@ -206,6 +206,18 @@ class AuthenticationTests(ServerTestCase):
         self.assertIn(b"const expired = await sessionExpired();", body)
         self.assertNotIn(b'<form action="/login"', body)
 
+    def test_mobile_zoom_animation_is_served(self) -> None:
+        self.start_server()
+        _status, _headers, cookie = self.login()
+
+        status, _headers, body = self.request("GET", "/", headers={"Cookie": cookie})
+
+        self.assertEqual(status, 200)
+        self.assertIn(b"function startZoomAnimation", body)
+        self.assertIn(b"function cancelZoomAnimation", body)
+        self.assertIn(b"img.animate(", body)
+        self.assertIn(b"prefers-reduced-motion: reduce", body)
+
     def test_head_requests_return_headers_without_a_body(self) -> None:
         self.start_server(self.make_paths(("one.png",)))
         _status, _headers, cookie = self.login()
