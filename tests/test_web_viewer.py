@@ -172,13 +172,15 @@ class AuthenticationTests(ServerTestCase):
         auth = {"Cookie": cookie}
         status, _headers, body = self.request("GET", "/api/manifest", headers=auth)
         self.assertEqual(status, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["count"], 2)
+        self.assertEqual(manifest["names"], ["zeta.png", "alpha.png"])
+        self.assertEqual(manifest["characters"], [None, None])
+        self.assertEqual(manifest["order"], "sort")
+        self.assertEqual(manifest["sort"], {"by": "name", "reverse": False})
         self.assertEqual(
-            json.loads(body),
-            {
-                "count": 2,
-                "names": ["zeta.png", "alpha.png"],
-                "characters": [None, None],
-            },
+            [option["value"] for option in manifest["sort_options"]],
+            ["name", "created", "modified", "size"],
         )
 
         status, headers, body = self.request("GET", "/image/1", headers=auth)
@@ -506,6 +508,274 @@ class CharacterNameTests(ServerTestCase):
         self.assertIn(b'id="nameBadge"', body)
         self.assertIn(b"function updateNameBadge()", body)
         self.assertIn(b"function placeNameBadge()", body)
+
+
+class OrderingTests(ServerTestCase):
+    """Sorting and session shuffle for the web viewer."""
+
+    def make_sized_paths(self) -> list[Path]:
+        """Three PNG-named files in explicit order b, a, c with sizes 30, 10, 20."""
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        folder = Path(directory.name)
+        paths: list[Path] = []
+        for name, size in (("b.png", 30), ("a.png", 10), ("c.png", 20)):
+            path = folder / name
+            path.write_bytes(b"x" * size)
+            paths.append(path.resolve())
+        return paths
+
+    def sort_headers(self, cookie: str) -> dict[str, str]:
+        return {"Cookie": cookie, "Content-Type": "application/json"}
+
+    def test_manifest_reports_sort_state_and_options(self) -> None:
+        self.start_server()
+        _status, _headers, cookie = self.login()
+
+        status, _headers, body = self.request(
+            "GET", "/api/manifest", headers={"Cookie": cookie}
+        )
+
+        self.assertEqual(status, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["order"], "sort")
+        self.assertEqual(manifest["sort"], {"by": "name", "reverse": False})
+        self.assertEqual(
+            manifest["sort_options"],
+            [
+                {"value": "name", "label": "Name"},
+                {"value": "created", "label": "Date created/changed"},
+                {"value": "modified", "label": "Date modified"},
+                {"value": "size", "label": "Size"},
+            ],
+        )
+
+    def test_sort_and_shuffle_require_login(self) -> None:
+        self.start_server()
+
+        for path in ("/api/sort", "/api/shuffle"):
+            status, _headers, _body = self.request(
+                "POST",
+                path,
+                body=b"{}",
+                headers={"Content-Type": "application/json"},
+            )
+            self.assertEqual(status, 401, path)
+
+    def test_sort_endpoint_reorders_images_and_serves_them_in_new_order(self) -> None:
+        self.start_server(self.make_sized_paths())
+        _status, _headers, cookie = self.login()
+        headers = self.sort_headers(cookie)
+
+        status, _headers, body = self.request(
+            "POST", "/api/sort", body=json.dumps({"by": "size"}), headers=headers
+        )
+
+        self.assertEqual(status, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["names"], ["a.png", "c.png", "b.png"])
+        self.assertEqual(manifest["order"], "sort")
+        self.assertEqual(manifest["sort"], {"by": "size", "reverse": False})
+
+        _status, _headers, body = self.request(
+            "GET", "/image/0", headers={"Cookie": cookie}
+        )
+        self.assertEqual(body, b"x" * 10)
+        _status, _headers, body = self.request(
+            "GET", "/image/2", headers={"Cookie": cookie}
+        )
+        self.assertEqual(body, b"x" * 30)
+
+        _status, _headers, body = self.request(
+            "GET", "/api/manifest", headers={"Cookie": cookie}
+        )
+        self.assertEqual(json.loads(body)["names"], ["a.png", "c.png", "b.png"])
+
+        status, _headers, body = self.request(
+            "POST",
+            "/api/sort",
+            body=json.dumps({"by": "size", "reverse": True}),
+            headers=headers,
+        )
+        self.assertEqual(status, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["names"], ["b.png", "c.png", "a.png"])
+        self.assertEqual(manifest["sort"], {"by": "size", "reverse": True})
+
+    def test_sort_endpoint_rejects_bad_requests_without_changing_order(self) -> None:
+        self.start_server()
+        _status, _headers, cookie = self.login()
+        headers = self.sort_headers(cookie)
+
+        for body in (
+            b"",
+            b"not json",
+            b"[]",
+            b'{"by": 5}',
+            b'{"by": "size", "reverse": "yes"}',
+            b'{"by": "colour"}',
+            b'{"by": "given"}',
+        ):
+            status, _headers, _body = self.request(
+                "POST", "/api/sort", body=body, headers=headers
+            )
+            self.assertEqual(status, 400, body)
+
+        status, _headers, _body = self.request(
+            "POST", "/api/sort", body=b"x" * 2000, headers=headers
+        )
+        self.assertEqual(status, 400)
+
+        status, _headers, body = self.request(
+            "GET", "/api/manifest", headers={"Cookie": cookie}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["names"], ["one.png", "two.png", "three.png"])
+
+    def test_sort_endpoint_rejects_cross_origin_requests(self) -> None:
+        self.start_server()
+        _status, _headers, cookie = self.login()
+        headers = self.sort_headers(cookie)
+        headers["Origin"] = "http://evil.example"
+
+        status, _headers, _body = self.request(
+            "POST", "/api/sort", body=b'{"by": "size"}', headers=headers
+        )
+
+        self.assertEqual(status, 403)
+
+    def test_shuffle_endpoint_reorders_for_the_session_only(self) -> None:
+        self.start_server(self.make_sized_paths())
+        _status, _headers, cookie = self.login()
+        headers = self.sort_headers(cookie)
+
+        with patch("web_viewer.random.shuffle", side_effect=lambda items: items.reverse()):
+            status, _headers, body = self.request(
+                "POST", "/api/shuffle", headers=headers
+            )
+
+        self.assertEqual(status, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["names"], ["c.png", "a.png", "b.png"])
+        self.assertEqual(manifest["order"], "shuffled")
+        self.assertEqual(manifest["sort"], {"by": "name", "reverse": False})
+
+        _status, _headers, body = self.request(
+            "GET", "/image/0", headers={"Cookie": cookie}
+        )
+        self.assertEqual(body, b"x" * 20)
+
+        status, _headers, body = self.request(
+            "POST", "/api/sort", body=b'{"by": "name"}', headers=headers
+        )
+        self.assertEqual(status, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["names"], ["a.png", "b.png", "c.png"])
+        self.assertEqual(manifest["order"], "sort")
+
+    def test_shuffle_always_changes_the_order(self) -> None:
+        self.start_server(self.make_sized_paths())
+
+        with patch("web_viewer.random.shuffle", side_effect=lambda items: None):
+            status, _headers, body = self.request(
+                "POST",
+                "/api/shuffle",
+                headers=self.sort_headers(self.login()[2]),
+            )
+
+        self.assertEqual(status, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["order"], "shuffled")
+        self.assertEqual(manifest["names"], ["a.png", "c.png", "b.png"])
+
+    def test_sort_saves_config_when_saving_is_allowed(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        config_file = Path(directory.name) / "config.yaml"
+        config = default_config()
+        config["custom"] = "kept"
+        app = ViewerApp(
+            self.make_sized_paths(),
+            self.PIN,
+            sort_by="name",
+            config_file=config_file,
+            config=config,
+            allow_config_save=True,
+        )
+
+        app.set_sort("modified", True)
+
+        saved = load_config(config_file)
+        self.assertEqual(saved["sort"], {"by": "modified", "reverse": True})
+        self.assertEqual(saved["custom"], "kept")
+
+        app.shuffle()
+        self.assertEqual(load_config(config_file)["sort"]["by"], "modified")
+
+    def test_sort_does_not_save_config_when_saving_is_disabled(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        config_file = Path(directory.name) / "config.yaml"
+        config = default_config()
+        app = ViewerApp(
+            self.make_sized_paths(),
+            self.PIN,
+            config_file=config_file,
+            config=config,
+            allow_config_save=False,
+        )
+
+        app.set_sort("size", False)
+
+        self.assertFalse(config_file.exists())
+        self.assertEqual([path.name for path in app.paths], ["a.png", "c.png", "b.png"])
+
+    def test_explicit_file_lists_offer_and_restore_given_order(self) -> None:
+        paths = self.make_sized_paths()
+        app = ViewerApp(paths, self.PIN, initial_sorted=False)
+
+        manifest = json.loads(app.manifest)
+        self.assertEqual(manifest["order"], "given")
+        self.assertEqual(manifest["names"], ["b.png", "a.png", "c.png"])
+        self.assertEqual(
+            [option["value"] for option in manifest["sort_options"]],
+            ["given", "name", "created", "modified", "size"],
+        )
+
+        app.set_sort("name", False)
+        self.assertEqual([path.name for path in app.paths], ["a.png", "b.png", "c.png"])
+        self.assertEqual(json.loads(app.manifest)["order"], "sort")
+
+        app.set_sort("given", False)
+        self.assertEqual([path.name for path in app.paths], ["b.png", "a.png", "c.png"])
+        self.assertEqual(json.loads(app.manifest)["order"], "given")
+
+        with self.assertRaises(ValueError):
+            app.set_sort("bogus", False)
+
+    def test_sorted_apps_reject_given_order(self) -> None:
+        app = ViewerApp(self.make_sized_paths(), self.PIN)
+
+        with self.assertRaises(ValueError):
+            app.set_sort("given", False)
+
+    def test_viewer_page_has_sort_controls(self) -> None:
+        self.start_server()
+        _status, _headers, cookie = self.login()
+
+        status, _headers, body = self.request("GET", "/", headers={"Cookie": cookie})
+
+        self.assertEqual(status, 200)
+        for marker in (
+            b'id="sortButton"',
+            b'id="sortSelect"',
+            b'id="reverseOrder"',
+            b'id="shuffleButton"',
+            b"function applyManifest",
+            b"/api/sort",
+            b"/api/shuffle",
+        ):
+            self.assertIn(marker, body)
 
 
 class RequestValidationTests(ServerTestCase):

@@ -113,7 +113,8 @@ python web_viewer.py
 ```
 
 It accepts the same path arguments as `viewer.py` (including `default_folder`
-when omitted) and uses the saved sort order from `config.yaml`. The port is
+when omitted) and uses the saved sort order from `config.yaml`. The order can
+be changed from the page (see below). The port is
 chosen randomly on the first launch, saved in `web_viewer.json` next to the
 script, and reused on later launches when it is still free. If another program
 has taken the saved port, a new free port is chosen and saved.
@@ -155,6 +156,17 @@ rejects such HTTPS attempts and logs them at most once per minute per device.
 
 - Use the on-screen left/right arrows, swipe left/right on the image, or press
   `Left` / `Right` to move between images. Navigation wraps at the ends.
+- Open the **Sort** button in the top-right corner to change the order while
+  browsing: choose **Name**, **Date created/changed**, **Date modified**, or
+  **Size** under **Sort by**, and tick **Reverse order** to flip the order.
+  The same options as the desktop viewer are used, and the choice is saved to
+  `config.yaml` so the desktop viewer opens in the same order next time. When
+  several PNG files were passed on the command line, **Given order** is also
+  offered to return to the argument order.
+- **Shuffle** reorders the list randomly for the running web viewer session
+  only. It is not saved to `config.yaml` and does not affect the desktop
+  viewer; choosing a sort option or restarting the web viewer restores the
+  saved order. The image on screen stays put when the order changes.
 - Tap or click the number in the top-center `x of N` control, type an image
   number, and press `Enter` (or leave the field) to jump there. `Escape` cancels
   the edit. Out-of-range numbers are clamped to the first or last image.

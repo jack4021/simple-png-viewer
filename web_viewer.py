@@ -23,6 +23,7 @@ import ipaddress
 import json
 import math
 import os
+import random
 import re
 import secrets
 import socket
@@ -42,6 +43,9 @@ from typing import Callable
 
 from viewer import (
     APP_DIR,
+    DEFAULT_SORT_BY,
+    SORT_OPTIONS,
+    SORT_VALUES,
     ViewerError,
     collect_folder_images,
     collect_image_files,
@@ -49,6 +53,7 @@ from viewer import (
     is_valid_web_pin,
     load_config_with_status,
     save_config,
+    sort_images,
 )
 
 STATE_FILENAME = "web_viewer.json"
@@ -60,6 +65,7 @@ GENERATED_PIN_DIGITS = 6
 MAX_LOGIN_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 60.0
 MAX_LOGIN_BODY_BYTES = 1024
+MAX_SORT_BODY_BYTES = 1024
 MAX_DISCARD_BODY_BYTES = 64 * 1024
 SESSION_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
 MAX_SESSIONS = 128
@@ -352,27 +358,121 @@ class ViewerApp:
         paths: list[Path],
         pin: str,
         clock: Callable[[], float] = time.monotonic,
+        *,
+        sort_by: str = DEFAULT_SORT_BY,
+        reverse: bool = False,
+        initial_sorted: bool = True,
+        config_file: Path | None = None,
+        config: dict | None = None,
+        allow_config_save: bool = False,
     ) -> None:
         if not is_valid_web_pin(pin):
             raise ValueError("web PIN must be 4 to 12 digits")
-        self.paths = list(paths)
+        if sort_by not in SORT_VALUES:
+            raise ValueError(f"unknown sort order: {sort_by}")
         self.pin = pin
         self._clock = clock
         self._lock = threading.Lock()
         self._sessions: dict[str, float] = {}
         self._login_failures: dict[str, list[float]] = {}
-        self._manifest = json.dumps(
+        # The order given on the command line, kept so explicit file lists can
+        # return to it after sorting or shuffling. Callers pass folder lists
+        # already sorted (main() uses collect_folder_images()).
+        self._given_paths = list(paths)
+        self._paths = list(paths)
+        self._characters = {
+            path: read_character_name(path) for path in self._given_paths
+        }
+        self.sort_by = sort_by
+        self.reverse = bool(reverse)
+        self.order = "sort" if initial_sorted else "given"
+        self._given_order_available = not initial_sorted
+        self._config_file = config_file
+        self._config = config
+        self._allow_config_save = allow_config_save
+        self._manifest = self._build_manifest_locked()
+
+    def _build_manifest_locked(self) -> bytes:
+        sort_options = [
+            {"value": value, "label": label} for label, value in SORT_OPTIONS
+        ]
+        if self._given_order_available:
+            sort_options.insert(0, {"value": "given", "label": "Given order"})
+        return json.dumps(
             {
-                "count": len(self.paths),
-                "names": [path.name for path in self.paths],
-                "characters": [read_character_name(path) for path in self.paths],
+                "count": len(self._paths),
+                "names": [path.name for path in self._paths],
+                "characters": [self._characters[path] for path in self._paths],
+                "order": self.order,
+                "sort": {"by": self.sort_by, "reverse": self.reverse},
+                "sort_options": sort_options,
             },
             ensure_ascii=True,
         ).encode("utf-8")
 
     @property
+    def paths(self) -> list[Path]:
+        with self._lock:
+            return list(self._paths)
+
+    @property
     def manifest(self) -> bytes:
-        return self._manifest
+        with self._lock:
+            return self._manifest
+
+    def _save_sort_locked(self) -> None:
+        config = self._config
+        if (
+            not self._allow_config_save
+            or self._config_file is None
+            or not isinstance(config, dict)
+        ):
+            return
+        sort = config.get("sort")
+        if not isinstance(sort, dict):
+            sort = {}
+            config["sort"] = sort
+        if sort.get("by") == self.sort_by and sort.get("reverse") == self.reverse:
+            return
+        sort["by"] = self.sort_by
+        sort["reverse"] = self.reverse
+        save_config(self._config_file, config)
+
+    def set_sort(self, sort_by: str, reverse: bool = False) -> None:
+        """Reorder the list; "given" restores the command-line order."""
+        if sort_by == "given":
+            if not self._given_order_available:
+                raise ValueError("unknown sort order: given")
+        elif sort_by not in SORT_VALUES:
+            raise ValueError(f"unknown sort order: {sort_by}")
+        with self._lock:
+            if sort_by == "given":
+                self._paths = list(self._given_paths)
+                self.order = "given"
+            else:
+                self._paths = sort_images(self._paths, sort_by, reverse)
+                self.sort_by = sort_by
+                self.order = "sort"
+            self.reverse = bool(reverse)
+            self._manifest = self._build_manifest_locked()
+            if sort_by != "given":
+                self._save_sort_locked()
+
+    def shuffle(self) -> None:
+        """Shuffle the list for this session only; nothing is saved."""
+        with self._lock:
+            if len(self._paths) > 1:
+                original = list(self._paths)
+                for _ in range(8):
+                    random.shuffle(self._paths)
+                    if self._paths != original:
+                        break
+                else:
+                    # random.shuffle kept repeating the same order (tiny lists,
+                    # or a stubbed RNG); rotate instead so it always changes.
+                    self._paths = original[1:] + original[:1]
+                self.order = "shuffled"
+            self._manifest = self._build_manifest_locked()
 
     def _prune_sessions_locked(self, now: float) -> None:
         expired = [
@@ -566,6 +666,52 @@ VIEWER_PAGE = textwrap.dedent(
     .position-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(122, 167, 255, .22); }
     .position-input:disabled { opacity: .55; }
     .position-total { white-space: nowrap; }
+    .sort-toggle {
+      position: absolute; right: max(.6rem, env(safe-area-inset-right)); top: 50%;
+      transform: translateY(-50%); display: inline-flex; align-items: center; gap: .35rem;
+      height: 2.15rem; padding: 0 .85rem; border: 1px solid var(--border); border-radius: 999px;
+      background: var(--panel); color: var(--fg); font: inherit; font-size: .92rem;
+      cursor: pointer; touch-action: manipulation;
+    }
+    .sort-toggle:hover { background: #2a2a2a; }
+    .sort-toggle:active { transform: translateY(-50%) scale(.96); }
+    .sort-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .sort-toggle[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+    .sort-toggle svg { width: 1.05rem; height: 1.05rem; }
+    .sort-panel {
+      position: absolute; z-index: 4; top: calc(100% + .25rem);
+      right: max(.6rem, env(safe-area-inset-right));
+      width: min(17rem, calc(100vw - 1rem)); display: grid; gap: .6rem;
+      padding: .85rem; border: 1px solid var(--border); border-radius: 12px;
+      background: var(--panel); box-shadow: 0 16px 44px rgba(0, 0, 0, .5); text-align: left;
+    }
+    .sort-label {
+      color: var(--muted); font-size: .78rem; text-transform: uppercase;
+      letter-spacing: .06em; margin-bottom: -.3rem;
+    }
+    .sort-select {
+      width: 100%; padding: .55rem .6rem; border: 1px solid #4a4a4a; border-radius: 8px;
+      background: #121212; color: var(--fg); font: inherit; font-size: .95rem; outline: none;
+    }
+    .sort-select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(122, 167, 255, .22); }
+    .sort-select:disabled, .sort-shuffle:disabled { opacity: .55; cursor: default; }
+    .sort-check {
+      display: flex; align-items: center; gap: .5rem; color: var(--fg);
+      font-size: .95rem; cursor: pointer;
+    }
+    .sort-check input {
+      width: 1.05rem; height: 1.05rem; margin: 0; accent-color: var(--accent);
+      cursor: pointer;
+    }
+    .sort-check input:disabled { cursor: default; }
+    .sort-shuffle {
+      padding: .55rem .8rem; border: 1px solid var(--border); border-radius: 8px;
+      background: #262626; color: var(--fg); font: inherit; font-size: .95rem;
+      font-weight: 600; cursor: pointer; touch-action: manipulation;
+    }
+    .sort-shuffle:hover { background: #303030; }
+    .sort-shuffle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .sort-shuffle.is-active { border-color: var(--accent); color: var(--accent); }
     .stage {
       position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden;
       touch-action: pan-y; user-select: none; -webkit-user-select: none;
@@ -666,6 +812,16 @@ VIEWER_PAGE = textwrap.dedent(
           <input id="position" class="position-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" spellcheck="false" aria-label="Image number" value="1" disabled>
           <span class="position-total" id="total">of &hellip;</span>
         </div>
+        <button class="sort-toggle" id="sortButton" type="button" aria-expanded="false" aria-controls="sortPanel" aria-label="Sort and shuffle" title="Sort and shuffle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h6"/></svg>
+          <span>Sort</span>
+        </button>
+        <div class="sort-panel" id="sortPanel" role="group" aria-label="Image order" hidden>
+          <label class="sort-label" for="sortSelect">Sort by</label>
+          <select class="sort-select" id="sortSelect" disabled></select>
+          <label class="sort-check"><input id="reverseOrder" type="checkbox" disabled> Reverse order</label>
+          <button class="sort-shuffle" id="shuffleButton" type="button" aria-pressed="false" disabled>Shuffle</button>
+        </div>
       </header>
       <section class="stage" id="stage" aria-label="Image viewer">
         <div class="frame">
@@ -695,6 +851,11 @@ VIEWER_PAGE = textwrap.dedent(
       const positionInput = document.getElementById('position');
       const totalLabel = document.getElementById('total');
       const badge = document.getElementById('nameBadge');
+      const sortButton = document.getElementById('sortButton');
+      const sortPanel = document.getElementById('sortPanel');
+      const sortSelect = document.getElementById('sortSelect');
+      const reverseCheck = document.getElementById('reverseOrder');
+      const shuffleButton = document.getElementById('shuffleButton');
 
       let count = 0;
       let names = [];
@@ -706,6 +867,9 @@ VIEWER_PAGE = textwrap.dedent(
       let tapStart = null;
       let zoomRestoreScroll = 0;
       let zoomAnimation = null;
+      let order = 'sort';
+      let sortState = { by: 'name', reverse: false };
+      let orderBusy = false;
       const preloads = new Map();
       // Must match the @media rule in the stylesheet that switches the stage
       // to the fit-width, scrollable layout.
@@ -1073,6 +1237,157 @@ VIEWER_PAGE = textwrap.dedent(
         if (count > 0) positionInput.value = String(current + 1);
       }
 
+      function buildSortOptions(options) {
+        sortSelect.textContent = '';
+        for (const option of options) {
+          if (!option || typeof option.value !== 'string' || typeof option.label !== 'string') continue;
+          const element = document.createElement('option');
+          element.value = option.value;
+          element.textContent = option.label;
+          sortSelect.appendChild(element);
+        }
+      }
+
+      function syncSortControls() {
+        const wanted = order === 'given' ? 'given' : sortState.by;
+        let matched = false;
+        for (const option of sortSelect.options) {
+          if (option.value === wanted) {
+            matched = true;
+            break;
+          }
+        }
+        if (matched) sortSelect.value = wanted;
+        reverseCheck.checked = sortState.reverse;
+        const shuffled = order === 'shuffled';
+        shuffleButton.classList.toggle('is-active', shuffled);
+        shuffleButton.setAttribute('aria-pressed', shuffled ? 'true' : 'false');
+      }
+
+      function setSortPanelOpen(open) {
+        sortPanel.hidden = !open;
+        sortButton.setAttribute('aria-expanded', open ? 'true' : 'false');
+      }
+
+      function readManifestState(data) {
+        count = data.count;
+        names = data.names;
+        characters =
+          Array.isArray(data.characters) && data.characters.length === data.count
+            ? data.characters
+            : [];
+        if (data.sort && typeof data.sort.by === 'string') {
+          sortState = { by: data.sort.by, reverse: !!data.sort.reverse };
+        }
+        order = typeof data.order === 'string' ? data.order : 'sort';
+        if (Array.isArray(data.sort_options)) buildSortOptions(data.sort_options);
+        syncSortControls();
+        sortSelect.disabled = false;
+        reverseCheck.disabled = false;
+        shuffleButton.disabled = false;
+      }
+
+      function manifestValid(data) {
+        return (
+          !!data &&
+          Number.isInteger(data.count) &&
+          data.count >= 1 &&
+          Array.isArray(data.names) &&
+          data.names.length === data.count
+        );
+      }
+
+      function applyManifest(data, keepName) {
+        if (!manifestValid(data)) throw new Error('Invalid image list');
+        const previous = current;
+        readManifestState(data);
+        preloads.clear();
+        let nextIndex = typeof keepName === 'string' ? names.indexOf(keepName) : -1;
+        if (nextIndex < 0) nextIndex = 0;
+        current = nextIndex;
+        syncPosition();
+        if (nextIndex === previous) {
+          preloadNeighbors();
+        } else {
+          render();
+        }
+      }
+
+      async function postJson(url, payload) {
+        const options = {
+          method: 'POST',
+          cache: 'no-store',
+          credentials: 'same-origin',
+          headers: {},
+        };
+        if (payload !== undefined) {
+          options.headers['Content-Type'] = 'application/json';
+          options.body = JSON.stringify(payload);
+        }
+        const response = await fetch(url, options);
+        if (response.status === 401) {
+          window.location.reload();
+          return null;
+        }
+        if (!response.ok) throw new Error('HTTP ' + response.status);
+        return await response.json();
+      }
+
+      async function requestOrder(url, payload) {
+        if (orderBusy || count === 0) return;
+        orderBusy = true;
+        sortSelect.disabled = true;
+        reverseCheck.disabled = true;
+        shuffleButton.disabled = true;
+        const currentName = names[current];
+        try {
+          const data = await postJson(url, payload);
+          if (data === null) return;
+          applyManifest(data, currentName);
+        } catch (error) {
+          syncSortControls();
+          showMessage('Could not change the image order.');
+        } finally {
+          orderBusy = false;
+          sortSelect.disabled = false;
+          reverseCheck.disabled = false;
+          shuffleButton.disabled = false;
+        }
+      }
+
+      sortButton.addEventListener('click', () => {
+        setSortPanelOpen(sortPanel.hidden);
+      });
+
+      sortSelect.addEventListener('change', () => {
+        const by = sortSelect.value;
+        if (!by) {
+          syncSortControls();
+          return;
+        }
+        if (by === 'given') {
+          requestOrder('/api/sort', { by: 'given', reverse: false });
+          return;
+        }
+        requestOrder('/api/sort', { by: by, reverse: reverseCheck.checked });
+      });
+
+      reverseCheck.addEventListener('change', () => {
+        let by = sortSelect.value;
+        if (!by || by === 'given') by = sortState.by;
+        requestOrder('/api/sort', { by: by, reverse: reverseCheck.checked });
+      });
+
+      shuffleButton.addEventListener('click', () => {
+        requestOrder('/api/shuffle');
+      });
+
+      document.addEventListener('pointerdown', (event) => {
+        if (sortPanel.hidden) return;
+        if (sortPanel.contains(event.target) || sortButton.contains(event.target)) return;
+        setSortPanelOpen(false);
+      });
+
       function commitPosition() {
         if (count === 0) return;
         const raw = positionInput.value.trim();
@@ -1120,7 +1435,13 @@ VIEWER_PAGE = textwrap.dedent(
 
       document.addEventListener('keydown', (event) => {
         if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
-        if (document.activeElement === positionInput) return;
+        const active = document.activeElement;
+        if (
+          active &&
+          (active.tagName === 'INPUT' || active.tagName === 'SELECT' || active.tagName === 'TEXTAREA')
+        ) {
+          return;
+        }
         if (event.key === 'ArrowLeft') {
           event.preventDefault();
           step(-1);
@@ -1128,6 +1449,12 @@ VIEWER_PAGE = textwrap.dedent(
           event.preventDefault();
           step(1);
         }
+      });
+
+      document.addEventListener('keydown', (event) => {
+        if (event.key !== 'Escape' || sortPanel.hidden) return;
+        setSortPanelOpen(false);
+        sortButton.focus();
       });
 
       function finishDrag(event, cancelled) {
@@ -1268,21 +1595,10 @@ VIEWER_PAGE = textwrap.dedent(
           }
           if (!response.ok) throw new Error('HTTP ' + response.status);
           const data = await response.json();
-          if (
-            !data ||
-            !Number.isInteger(data.count) ||
-            data.count < 1 ||
-            !Array.isArray(data.names) ||
-            data.names.length !== data.count
-          ) {
+          if (!manifestValid(data)) {
             throw new Error('Invalid image list');
           }
-          count = data.count;
-          names = data.names;
-          characters =
-            Array.isArray(data.characters) && data.characters.length === data.count
-              ? data.characters
-              : [];
+          readManifestState(data);
           current = 0;
           positionInput.disabled = false;
           syncPosition();
@@ -1490,12 +1806,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         elif path == "/api/manifest":
             if not self._require_auth():
                 return
-            self._send_bytes(
-                HTTPStatus.OK,
-                self.server.app.manifest,
-                "application/json; charset=utf-8",
-                {"Cache-Control": "no-store"},
-            )
+            self._send_manifest()
         else:
             match = IMAGE_PATH_RE.fullmatch(path)
             if match is None:
@@ -1517,8 +1828,96 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path == "/login":
             self._handle_login()
+        elif path == "/api/sort":
+            self._handle_sort()
+        elif path == "/api/shuffle":
+            self._handle_shuffle()
         else:
             self._reject_request(HTTPStatus.NOT_FOUND, "Not found")
+
+    def _send_manifest(self) -> None:
+        self._send_bytes(
+            HTTPStatus.OK,
+            self.server.app.manifest,
+            "application/json; charset=utf-8",
+            {"Cache-Control": "no-store"},
+        )
+
+    def _read_api_body(self, limit: int) -> bytes | None:
+        """Read a small POST body, or answer 400 and close on a bad length."""
+        raw_lengths = self.headers.get_all("Content-Length") or []
+        length = -1
+        if len(raw_lengths) == 1:
+            raw_length = raw_lengths[0].strip()
+            if raw_length.isascii() and raw_length.isdigit():
+                length = int(raw_length)
+        if length < 0 or length > limit:
+            self._discard_request_body()
+            self.close_connection = True
+            self._send_text(
+                HTTPStatus.BAD_REQUEST,
+                "Invalid request\n",
+                {"Cache-Control": "no-store", "Connection": "close"},
+            )
+            return None
+        body = self.rfile.read(length) if length else b""
+        if len(body) != length:
+            self.close_connection = True
+            self._send_text(
+                HTTPStatus.BAD_REQUEST,
+                "Invalid request\n",
+                {"Cache-Control": "no-store", "Connection": "close"},
+            )
+            return None
+        return body
+
+    def _handle_sort(self) -> None:
+        body = self._read_api_body(MAX_SORT_BODY_BYTES)
+        if body is None:
+            return
+        if not self._is_authenticated():
+            self._send_text(
+                HTTPStatus.UNAUTHORIZED,
+                "Authentication required\n",
+                {"Cache-Control": "no-store"},
+            )
+            return
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = None
+        sort_by = payload.get("by") if isinstance(payload, dict) else None
+        reverse = payload.get("reverse", False) if isinstance(payload, dict) else None
+        if not isinstance(sort_by, str) or not isinstance(reverse, bool):
+            self._send_text(
+                HTTPStatus.BAD_REQUEST,
+                "Invalid sort request\n",
+                {"Cache-Control": "no-store"},
+            )
+            return
+        try:
+            self.server.app.set_sort(sort_by, reverse)
+        except ValueError as exc:
+            self._send_text(
+                HTTPStatus.BAD_REQUEST,
+                f"{exc}\n",
+                {"Cache-Control": "no-store"},
+            )
+            return
+        self._send_manifest()
+
+    def _handle_shuffle(self) -> None:
+        if not self._is_authenticated():
+            self._discard_request_body()
+            self._send_text(
+                HTTPStatus.UNAUTHORIZED,
+                "Authentication required\n",
+                {"Cache-Control": "no-store"},
+            )
+            return
+        self._discard_request_body()
+        self.server.app.shuffle()
+        self._send_manifest()
 
     def _handle_index(self) -> None:
         if self._is_authenticated():
@@ -1834,15 +2233,26 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if len(input_paths) == 1:
             paths, _index = collect_folder_images(input_paths[0], sort_by, reverse)
+            initial_sorted = True
         else:
             paths = collect_image_files(input_paths)
+            initial_sorted = False
     except ViewerError as exc:
         parser.error(str(exc))
 
     pin_setup = ensure_web_pin(
         config, config_file, allow_save=config_can_be_saved
     )
-    app = ViewerApp(paths, pin_setup.pin)
+    app = ViewerApp(
+        paths,
+        pin_setup.pin,
+        sort_by=sort_by,
+        reverse=reverse,
+        initial_sorted=initial_sorted,
+        config_file=config_file,
+        config=config,
+        allow_config_save=config_can_be_saved,
+    )
 
     state_file = state_path()
     saved_port = load_saved_port(state_file)
