@@ -217,6 +217,7 @@ class AuthenticationTests(ServerTestCase):
         self.assertIn(b"function cancelZoomAnimation", body)
         self.assertIn(b"img.animate(", body)
         self.assertIn(b"prefers-reduced-motion: reduce", body)
+        self.assertIn(b"width: 225%", body)
 
     def test_head_requests_return_headers_without_a_body(self) -> None:
         self.start_server(self.make_paths(("one.png",)))

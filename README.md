@@ -164,8 +164,9 @@ rejects such HTTPS attempts and logs them at most once per minute per device.
 - On phones and other narrow or touch screens, the image is scaled to fill the
   screen width and scrolls vertically when it is taller than the screen; the
   arrows float over the image instead of reserving side gutters.
-- Double-tap the image on those screens to zoom to 2x around the tapped point
-  and drag to pan around it; double-tap again to return to the full-width view.
+- Double-tap the image on those screens to smoothly zoom to 2.25x around the
+  tapped point and drag to pan around it; double-tap again to return to the
+  full-width view.
   The arrows and the position box keep working while zoomed, and moving to
   another image resets the zoom.
 - On larger screens with a mouse, hovering over the image zooms it to 200%

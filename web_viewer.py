@@ -646,10 +646,10 @@ VIEWER_PAGE = textwrap.dedent(
         padding: 0 0 .6rem;
       }
       #image { width: 100%; height: auto; max-height: none; margin: auto 0; }
-      /* Double-tap zoom: the image doubles in width and the stage scrolls in
-         both directions. */
+      /* Double-tap zoom: the image grows to 225% width and the stage scrolls
+         in both directions. */
       .stage.is-zoomed { overflow-x: auto; touch-action: pan-x pan-y; }
-      .stage.is-zoomed #image { flex: none; width: 200%; max-width: none; }
+      .stage.is-zoomed #image { flex: none; width: 225%; max-width: none; }
       .nav { position: fixed; top: calc(50% + var(--bar-height) / 2); }
       .message { position: fixed; top: calc(50% + var(--bar-height) / 2); }
     }
@@ -710,8 +710,8 @@ VIEWER_PAGE = textwrap.dedent(
       // Must match the @media rule in the stylesheet that switches the stage
       // to the fit-width, scrollable layout.
       const MOBILE_QUERY = '(max-width: 640px), (pointer: coarse) and (orientation: portrait)';
-      const ZOOM_DURATION_MS = 220;
-      const ZOOM_EASING = 'cubic-bezier(0.22, 0.61, 0.36, 1)';
+      const ZOOM_DURATION_MS = 280;
+      const ZOOM_EASING = 'cubic-bezier(0.4, 0, 0.2, 1)';
 
       function isMobileLayout() {
         return window.matchMedia(MOBILE_QUERY).matches;
