@@ -34,12 +34,14 @@ import time
 import urllib.parse
 import webbrowser
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http import HTTPStatus
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterable
+
+import yaml
 
 from viewer import (
     APP_DIR,
@@ -66,6 +68,7 @@ MAX_LOGIN_FAILURES = 5
 LOGIN_WINDOW_SECONDS = 60.0
 MAX_LOGIN_BODY_BYTES = 1024
 MAX_SORT_BODY_BYTES = 1024
+MAX_FILTER_BODY_BYTES = 8 * 1024
 MAX_DISCARD_BODY_BYTES = 64 * 1024
 SESSION_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
 MAX_SESSIONS = 128
@@ -289,38 +292,64 @@ def _decode_png_text_chunk(chunk_type: bytes, data: bytes, key: str) -> str | No
     return text.decode("utf-8", "replace")
 
 
-def read_png_text_chunk(path: Path, key: str) -> str | None:
-    """Return the value of a named PNG text chunk, or None when it is absent.
+def read_png_text_chunks(path: Path, keys: Iterable[str]) -> dict[str, str]:
+    """Return the named PNG text chunks present in a file.
 
-    Only the chunk headers are read, so this is cheap for large images. Any
-    unexpected file (not a PNG, truncated, bad chunk) counts as "no value" so
-    one odd file cannot break the image list.
+    Keys are matched case-insensitively and returned in lower case. Only the
+    chunk headers are read, so this is cheap for large images, and the scan
+    stops as soon as every requested key has been found. Any unexpected file
+    (not a PNG, truncated, bad chunk) counts as "no value" so one odd file
+    cannot break the image list.
     """
-    wanted = key.strip().casefold()
+    wanted = {key.strip().casefold() for key in keys if key.strip()}
+    found: dict[str, str] = {}
+    if not wanted:
+        return found
     try:
         with path.open("rb") as handle:
             if handle.read(8) != PNG_SIGNATURE:
-                return None
-            while True:
+                return found
+            while wanted:
                 header = handle.read(8)
                 if len(header) < 8:
-                    return None
+                    break
                 length = int.from_bytes(header[:4], "big")
                 chunk_type = header[4:8]
                 if chunk_type == b"IEND":
-                    return None
-                if chunk_type in PNG_TEXT_CHUNK_TYPES:
-                    if length > MAX_PNG_TEXT_CHUNK_BYTES:
-                        return None
+                    break
+                if chunk_type in PNG_TEXT_CHUNK_TYPES and length <= MAX_PNG_TEXT_CHUNK_BYTES:
                     data = handle.read(length)
-                    value = _decode_png_text_chunk(chunk_type, data, wanted)
-                    if value is not None:
-                        return value
+                    if len(data) < length:
+                        break
+                    handle.seek(4, os.SEEK_CUR)  # CRC
+                    keyword = data.partition(b"\x00")[0].decode("latin-1", "replace")
+                    keyword = keyword.strip().casefold()
+                    if keyword in wanted:
+                        value = _decode_png_text_chunk(chunk_type, data, keyword)
+                        if value is not None:
+                            found[keyword] = value
+                            wanted.discard(keyword)
                 else:
                     handle.seek(length, os.SEEK_CUR)
-                handle.seek(4, os.SEEK_CUR)  # CRC
+                    handle.seek(4, os.SEEK_CUR)  # CRC
     except OSError:
+        return found
+    return found
+
+
+def read_png_text_chunk(path: Path, key: str) -> str | None:
+    """Return the value of a named PNG text chunk, or None when it is absent."""
+    return read_png_text_chunks(path, (key,)).get(key.strip().casefold())
+
+
+def normalize_character_name(value: str | None) -> str | None:
+    """Return a display-safe name, or None when the value is unusable."""
+    if value is None:
         return None
+    value = " ".join(value.split())
+    if not value or len(value) > MAX_CHARACTER_NAME_CHARS:
+        return None
+    return value
 
 
 def read_character_name(path: Path) -> str | None:
@@ -329,13 +358,171 @@ def read_character_name(path: Path) -> str | None:
     Missing, empty, oversized or non-text values return None so callers can
     treat the name as optional.
     """
-    value = read_png_text_chunk(path, CHARACTER_CHUNK_KEY)
-    if value is None:
+    return normalize_character_name(read_png_text_chunk(path, CHARACTER_CHUNK_KEY))
+
+
+# ---------------------------------------------------------------------------
+# Filter configuration
+
+
+FILTER_CONFIG_FILENAMES = ("filters.yaml", "filters.yml", "filters.json")
+MAX_DISCOVERED_FILTER_VALUES = 200
+
+
+@dataclass(frozen=True)
+class FilterValue:
+    """One selectable option of a filter category.
+
+    ``exact`` options compare the whole chunk value (case-insensitively);
+    otherwise the option matches when ``needle`` appears inside the value.
+    """
+
+    value: str
+    label: str
+    needle: str
+    exact: bool
+
+
+@dataclass(frozen=True)
+class FilterCategory:
+    key: str
+    label: str
+    chunk: str
+    values: tuple[FilterValue, ...]
+
+
+def _filter_warn(message: str) -> None:
+    print(f"web_viewer.py: {message}", file=sys.stderr)
+
+
+def filter_config_path(app_dir: Path = APP_DIR) -> Path | None:
+    """Return the first filter file (YAML or JSON) present next to the script."""
+    for name in FILTER_CONFIG_FILENAMES:
+        candidate = app_dir / name
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_filter_values(key: str, raw: object) -> tuple[FilterValue, ...] | None:
+    """Parse a category's optional ``values`` entry; None means invalid."""
+    options: list[FilterValue] = []
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, str):
+                _filter_warn(f"filter {key!r}: values must be strings")
+                return None
+            text = " ".join(item.split())
+            if not text:
+                _filter_warn(f"filter {key!r}: empty value ignored")
+                continue
+            options.append(FilterValue(text, text, text, exact=True))
+    elif isinstance(raw, dict):
+        for label, needle in raw.items():
+            if not isinstance(label, str) or not isinstance(needle, str):
+                _filter_warn(f"filter {key!r}: values mapping must be text")
+                return None
+            label_text = " ".join(label.split())
+            needle_text = " ".join(needle.split())
+            if not label_text or not needle_text:
+                _filter_warn(f"filter {key!r}: empty label or match text ignored")
+                continue
+            options.append(
+                FilterValue(label_text, label_text, needle_text, exact=False)
+            )
+    else:
+        _filter_warn(f"filter {key!r}: values must be a list or a mapping")
         return None
-    value = " ".join(value.split())
-    if not value or len(value) > MAX_CHARACTER_NAME_CHARS:
-        return None
-    return value
+    return _dedupe_filter_values(options)
+
+
+def _dedupe_filter_values(options: list[FilterValue]) -> tuple[FilterValue, ...]:
+    seen: set[str] = set()
+    unique: list[FilterValue] = []
+    for option in options:
+        if option.value in seen:
+            continue
+        seen.add(option.value)
+        unique.append(option)
+    return tuple(unique)
+
+
+def parse_filters(data: object) -> list[FilterCategory]:
+    """Turn parsed filter-file data into categories, skipping bad entries."""
+    if data is None:
+        return []
+    if not isinstance(data, dict):
+        _filter_warn("filter file must be a mapping with a 'filters' key")
+        return []
+    raw = data.get("filters")
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        _filter_warn("'filters' must be a mapping of category id to settings")
+        return []
+
+    categories: list[FilterCategory] = []
+    for key, spec in raw.items():
+        if not isinstance(key, str) or not key.strip():
+            _filter_warn("filter category ids must be text; entry skipped")
+            continue
+        key = key.strip()
+        if not isinstance(spec, dict):
+            _filter_warn(f"filter {key!r}: must be a mapping; skipped")
+            continue
+        chunk = spec.get("chunk")
+        if not isinstance(chunk, str) or not chunk.strip():
+            _filter_warn(f"filter {key!r}: missing 'chunk' name; skipped")
+            continue
+        label = spec.get("label", key)
+        if not isinstance(label, str) or not label.strip():
+            _filter_warn(f"filter {key!r}: invalid 'label'; skipped")
+            continue
+        values_spec = spec.get("values")
+        if values_spec is None:
+            values: tuple[FilterValue, ...] = ()
+        else:
+            parsed = _parse_filter_values(key, values_spec)
+            if parsed is None:
+                continue
+            values = parsed
+        categories.append(
+            FilterCategory(key, " ".join(label.split()), chunk.strip(), values)
+        )
+    return categories
+
+
+def load_filters(path: Path | None) -> list[FilterCategory]:
+    """Load filter categories from a YAML or JSON file.
+
+    A missing, unreadable or malformed file yields no filters so the viewer
+    still starts; the problem is reported on stderr.
+    """
+    if path is None:
+        return []
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except (OSError, UnicodeError) as exc:
+        _filter_warn(f"cannot read filter file {path}: {exc}")
+        return []
+    try:
+        if path.suffix.lower() == ".json":
+            data = json.loads(text)
+        else:
+            data = yaml.safe_load(text)
+    except (json.JSONDecodeError, yaml.YAMLError) as exc:
+        _filter_warn(f"ignoring invalid filter file {path}: {exc}")
+        return []
+    return parse_filters(data)
+
+
+def filter_value_matches(text: str, option: FilterValue) -> bool:
+    normalized = " ".join(text.split()).casefold()
+    if option.exact:
+        return normalized == option.needle.casefold()
+    return option.needle.casefold() in normalized
 
 
 # ---------------------------------------------------------------------------
@@ -365,6 +552,7 @@ class ViewerApp:
         config_file: Path | None = None,
         config: dict | None = None,
         allow_config_save: bool = False,
+        filters: list[FilterCategory] | None = None,
     ) -> None:
         if not is_valid_web_pin(pin):
             raise ValueError("web PIN must be 4 to 12 digits")
@@ -379,10 +567,18 @@ class ViewerApp:
         # return to it after sorting or shuffling. Callers pass folder lists
         # already sorted (main() uses collect_folder_images()).
         self._given_paths = list(paths)
+        self._all_paths = list(paths)
         self._paths = list(paths)
+        self._raw_chunks = self._read_chunks(self._given_paths, filters or [])
         self._characters = {
-            path: read_character_name(path) for path in self._given_paths
+            path: normalize_character_name(
+                self._raw_chunks[path].get(CHARACTER_CHUNK_KEY)
+            )
+            for path in self._given_paths
         }
+        self._filters = self._resolve_filters(filters or [])
+        self._filter_values = self._build_filter_values(self._filters)
+        self._filter_selection: dict[str, tuple[str, ...]] = {}
         self.sort_by = sort_by
         self.reverse = bool(reverse)
         self.order = "sort" if initial_sorted else "given"
@@ -390,7 +586,66 @@ class ViewerApp:
         self._config_file = config_file
         self._config = config
         self._allow_config_save = allow_config_save
-        self._manifest = self._build_manifest_locked()
+        self._apply_filter_locked()
+
+    @staticmethod
+    def _read_chunks(
+        paths: list[Path], filters: list[FilterCategory]
+    ) -> dict[Path, dict[str, str]]:
+        keys = [CHARACTER_CHUNK_KEY] + [category.chunk for category in filters]
+        return {path: read_png_text_chunks(path, keys) for path in paths}
+
+    def _resolve_filters(
+        self, filters: list[FilterCategory]
+    ) -> list[FilterCategory]:
+        """Fill in categories without explicit values from the images."""
+        resolved: list[FilterCategory] = []
+        for category in filters:
+            if category.values:
+                resolved.append(category)
+                continue
+            chunk_key = category.chunk.casefold()
+            discovered: dict[str, str] = {}
+            for path in self._given_paths:
+                raw = self._raw_chunks[path].get(chunk_key)
+                if raw is None:
+                    continue
+                text = " ".join(raw.split())
+                if text and text.casefold() not in discovered:
+                    discovered[text.casefold()] = text
+            ordered = sorted(discovered.values(), key=lambda text: text.casefold())
+            if len(ordered) > MAX_DISCOVERED_FILTER_VALUES:
+                _filter_warn(
+                    f"filter {category.key!r}: {len(ordered)} values found; "
+                    f"only the first {MAX_DISCOVERED_FILTER_VALUES} are offered"
+                )
+                ordered = ordered[:MAX_DISCOVERED_FILTER_VALUES]
+            options = tuple(
+                FilterValue(text, text, text, exact=True) for text in ordered
+            )
+            resolved.append(replace(category, values=options))
+        return resolved
+
+    def _build_filter_values(
+        self, filters: list[FilterCategory]
+    ) -> dict[Path, dict[str, tuple[str, ...]]]:
+        values_by_path: dict[Path, dict[str, tuple[str, ...]]] = {}
+        for path in self._given_paths:
+            chunks = self._raw_chunks[path]
+            per_category: dict[str, tuple[str, ...]] = {}
+            for category in filters:
+                raw = chunks.get(category.chunk.casefold())
+                if raw is None:
+                    continue
+                matched = tuple(
+                    option.value
+                    for option in category.values
+                    if filter_value_matches(raw, option)
+                )
+                if matched:
+                    per_category[category.key] = matched
+            values_by_path[path] = per_category
+        return values_by_path
 
     def _build_manifest_locked(self) -> bytes:
         sort_options = [
@@ -401,14 +656,80 @@ class ViewerApp:
         return json.dumps(
             {
                 "count": len(self._paths),
+                "total_count": len(self._all_paths),
                 "names": [path.name for path in self._paths],
                 "characters": [self._characters[path] for path in self._paths],
                 "order": self.order,
                 "sort": {"by": self.sort_by, "reverse": self.reverse},
                 "sort_options": sort_options,
+                "filters": [
+                    {
+                        "key": category.key,
+                        "label": category.label,
+                        "values": [
+                            {"value": option.value, "label": option.label}
+                            for option in category.values
+                        ],
+                    }
+                    for category in self._filters
+                ],
+                "filter_selection": {
+                    key: list(values)
+                    for key, values in self._filter_selection.items()
+                },
             },
             ensure_ascii=True,
         ).encode("utf-8")
+
+    def _matches_filter_locked(self, path: Path) -> bool:
+        values = self._filter_values.get(path, {})
+        for key, wanted in self._filter_selection.items():
+            matched = values.get(key, ())
+            if not any(value in matched for value in wanted):
+                return False
+        return True
+
+    def _apply_filter_locked(self) -> None:
+        """Rebuild the visible list from the ordered list plus the filter."""
+        if self._filter_selection:
+            self._paths = [
+                path for path in self._all_paths if self._matches_filter_locked(path)
+            ]
+        else:
+            self._paths = list(self._all_paths)
+        self._manifest = self._build_manifest_locked()
+
+    def set_filter(self, selection: dict[str, list[str]] | None) -> None:
+        """Show only images matching the selection; {} clears the filter.
+
+        Within a category any listed value matches; across categories every
+        category must match. Unknown categories or values raise ValueError.
+        """
+        if selection is None:
+            selection = {}
+        if not isinstance(selection, dict):
+            raise ValueError("filter selection must be an object")
+        known = {
+            category.key: {option.value for option in category.values}
+            for category in self._filters
+        }
+        cleaned: dict[str, tuple[str, ...]] = {}
+        for key, values in selection.items():
+            if not isinstance(key, str) or key not in known:
+                raise ValueError(f"unknown filter category: {key}")
+            if not isinstance(values, (list, tuple)):
+                raise ValueError(f"filter values for {key} must be a list")
+            picked: list[str] = []
+            for value in values:
+                if not isinstance(value, str) or value not in known[key]:
+                    raise ValueError(f"unknown value for filter {key}: {value!r}")
+                if value not in picked:
+                    picked.append(value)
+            if picked:
+                cleaned[key] = tuple(picked)
+        with self._lock:
+            self._filter_selection = cleaned
+            self._apply_filter_locked()
 
     @property
     def paths(self) -> list[Path]:
@@ -447,32 +768,32 @@ class ViewerApp:
             raise ValueError(f"unknown sort order: {sort_by}")
         with self._lock:
             if sort_by == "given":
-                self._paths = list(self._given_paths)
+                self._all_paths = list(self._given_paths)
                 self.order = "given"
             else:
-                self._paths = sort_images(self._paths, sort_by, reverse)
+                self._all_paths = sort_images(self._all_paths, sort_by, reverse)
                 self.sort_by = sort_by
                 self.order = "sort"
             self.reverse = bool(reverse)
-            self._manifest = self._build_manifest_locked()
+            self._apply_filter_locked()
             if sort_by != "given":
                 self._save_sort_locked()
 
     def shuffle(self) -> None:
         """Shuffle the list for this session only; nothing is saved."""
         with self._lock:
-            if len(self._paths) > 1:
-                original = list(self._paths)
+            if len(self._all_paths) > 1:
+                original = list(self._all_paths)
                 for _ in range(8):
-                    random.shuffle(self._paths)
-                    if self._paths != original:
+                    random.shuffle(self._all_paths)
+                    if self._all_paths != original:
                         break
                 else:
                     # random.shuffle kept repeating the same order (tiny lists,
                     # or a stubbed RNG); rotate instead so it always changes.
-                    self._paths = original[1:] + original[:1]
+                    self._all_paths = original[1:] + original[:1]
                 self.order = "shuffled"
-            self._manifest = self._build_manifest_locked()
+            self._apply_filter_locked()
 
     def _prune_sessions_locked(self, now: float) -> None:
         expired = [
@@ -666,17 +987,22 @@ VIEWER_PAGE = textwrap.dedent(
     .position-input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(122, 167, 255, .22); }
     .position-input:disabled { opacity: .55; }
     .position-total { white-space: nowrap; }
-    .sort-toggle {
+    .bar-actions {
       position: absolute; right: max(.6rem, env(safe-area-inset-right)); top: 50%;
-      transform: translateY(-50%); display: inline-flex; align-items: center; gap: .35rem;
+      transform: translateY(-50%); display: flex; align-items: center; gap: .4rem;
+    }
+    .sort-toggle {
+      display: inline-flex; align-items: center; gap: .35rem;
       height: 2.15rem; padding: 0 .85rem; border: 1px solid var(--border); border-radius: 999px;
       background: var(--panel); color: var(--fg); font: inherit; font-size: .92rem;
       cursor: pointer; touch-action: manipulation;
     }
     .sort-toggle:hover { background: #2a2a2a; }
-    .sort-toggle:active { transform: translateY(-50%) scale(.96); }
+    .sort-toggle:active { transform: scale(.96); }
     .sort-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .sort-toggle[aria-expanded="true"] { border-color: var(--accent); color: var(--accent); }
+    .sort-toggle[aria-expanded="true"], .sort-toggle.is-active {
+      border-color: var(--accent); color: var(--accent);
+    }
     .sort-toggle svg { width: 1.05rem; height: 1.05rem; }
     .sort-panel {
       position: absolute; z-index: 4; top: calc(100% + .25rem);
@@ -684,6 +1010,28 @@ VIEWER_PAGE = textwrap.dedent(
       width: min(17rem, calc(100vw - 1rem)); display: grid; gap: .6rem;
       padding: .85rem; border: 1px solid var(--border); border-radius: 12px;
       background: var(--panel); box-shadow: 0 16px 44px rgba(0, 0, 0, .5); text-align: left;
+    }
+    .filter-panel { width: min(20rem, calc(100vw - 1rem)); }
+    .filter-status { color: var(--muted); font-size: .82rem; }
+    .filter-groups { display: grid; gap: .35rem; max-height: min(60vh, 26rem); overflow-y: auto; }
+    .filter-group {
+      border: 1px solid #3a3a3a; border-radius: 8px; background: #171717; overflow: hidden;
+    }
+    .filter-group summary {
+      padding: .5rem .65rem; cursor: pointer; color: var(--fg); font-size: .92rem;
+      user-select: none; -webkit-user-select: none;
+    }
+    .filter-group summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+    .filter-options {
+      display: grid; gap: .1rem; padding: 0 .65rem .55rem;
+      max-height: 12rem; overflow-y: auto;
+    }
+    .filter-option {
+      display: flex; align-items: center; gap: .5rem; padding: .2rem 0;
+      color: #d8d8d8; font-size: .9rem; cursor: pointer;
+    }
+    .filter-option input {
+      width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); cursor: pointer;
     }
     .sort-label {
       color: var(--muted); font-size: .78rem; text-transform: uppercase;
@@ -774,6 +1122,10 @@ VIEWER_PAGE = textwrap.dedent(
       .nav { width: 2.6rem; height: 2.6rem; }
       .frame { padding-bottom: .35rem; }
     }
+    @media (max-width: 520px) {
+      .sort-toggle span { display: none; }
+      .sort-toggle { padding: 0 .6rem; }
+    }
     @media (max-width: 420px) {
       .nav { width: 2.6rem; height: 2.6rem; }
       .nav-prev { left: .25rem; }
@@ -812,15 +1164,26 @@ VIEWER_PAGE = textwrap.dedent(
           <input id="position" class="position-input" type="text" inputmode="numeric" pattern="[0-9]*" autocomplete="off" spellcheck="false" aria-label="Image number" value="1" disabled>
           <span class="position-total" id="total">of &hellip;</span>
         </div>
-        <button class="sort-toggle" id="sortButton" type="button" aria-expanded="false" aria-controls="sortPanel" aria-label="Sort and shuffle" title="Sort and shuffle">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h6"/></svg>
-          <span>Sort</span>
-        </button>
+        <div class="bar-actions">
+          <button class="sort-toggle" id="filterButton" type="button" aria-expanded="false" aria-controls="filterPanel" aria-label="Filter images" title="Filter images" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5h16l-6 7v6l-4 2v-8L4 5z"/></svg>
+            <span>Filter</span>
+          </button>
+          <button class="sort-toggle" id="sortButton" type="button" aria-expanded="false" aria-controls="sortPanel" aria-label="Sort and shuffle" title="Sort and shuffle">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h10M4 18h6"/></svg>
+            <span>Sort</span>
+          </button>
+        </div>
         <div class="sort-panel" id="sortPanel" role="group" aria-label="Image order" hidden>
           <label class="sort-label" for="sortSelect">Sort by</label>
           <select class="sort-select" id="sortSelect" disabled></select>
           <label class="sort-check"><input id="reverseOrder" type="checkbox" disabled> Reverse order</label>
           <button class="sort-shuffle" id="shuffleButton" type="button" aria-pressed="false" disabled>Shuffle</button>
+        </div>
+        <div class="sort-panel filter-panel" id="filterPanel" role="group" aria-label="Image filters" hidden>
+          <div class="filter-status" id="filterStatus"></div>
+          <div class="filter-groups" id="filterGroups"></div>
+          <button class="sort-shuffle" id="filterClear" type="button" disabled>Clear filters</button>
         </div>
       </header>
       <section class="stage" id="stage" aria-label="Image viewer">
@@ -856,11 +1219,18 @@ VIEWER_PAGE = textwrap.dedent(
       const sortSelect = document.getElementById('sortSelect');
       const reverseCheck = document.getElementById('reverseOrder');
       const shuffleButton = document.getElementById('shuffleButton');
+      const filterButton = document.getElementById('filterButton');
+      const filterPanel = document.getElementById('filterPanel');
+      const filterGroups = document.getElementById('filterGroups');
+      const filterStatus = document.getElementById('filterStatus');
+      const filterClear = document.getElementById('filterClear');
 
       let count = 0;
+      let totalCount = 0;
       let names = [];
       let characters = [];
       let current = 0;
+      let hasImage = false;
       let loadToken = 0;
       let drag = null;
       let lastTap = null;
@@ -870,6 +1240,9 @@ VIEWER_PAGE = textwrap.dedent(
       let order = 'sort';
       let sortState = { by: 'name', reverse: false };
       let orderBusy = false;
+      let filterSpec = [];
+      let filterSignature = '';
+      let filterSelection = {};
       const preloads = new Map();
       // Must match the @media rule in the stylesheet that switches the stage
       // to the fit-width, scrollable layout.
@@ -1121,7 +1494,16 @@ VIEWER_PAGE = textwrap.dedent(
       }
 
       function syncPosition() {
-        if (count === 0) return;
+        if (count === 0) {
+          positionInput.value = '';
+          positionInput.disabled = true;
+          totalLabel.textContent = 'of 0';
+          document.title = 'PNG Viewer';
+          prevButton.disabled = true;
+          nextButton.disabled = true;
+          return;
+        }
+        positionInput.disabled = false;
         positionInput.value = String(current + 1);
         positionInput.style.width = positionWidth();
         totalLabel.textContent = 'of ' + count;
@@ -1129,6 +1511,23 @@ VIEWER_PAGE = textwrap.dedent(
         const disabled = count <= 1;
         prevButton.disabled = disabled;
         nextButton.disabled = disabled;
+      }
+
+      function showEmptyState() {
+        loadToken += 1;
+        resetDragVisual();
+        clearHoverZoom();
+        stage.classList.remove('is-zoomed');
+        img.onload = null;
+        img.onerror = null;
+        img.removeAttribute('src');
+        img.classList.remove('is-loading');
+        img.classList.add('is-failed');
+        spinner.hidden = true;
+        badge.hidden = true;
+        hasImage = false;
+        showMessage('No images match the filter.');
+        syncPosition();
       }
 
       function resetDragVisual() {
@@ -1177,6 +1576,7 @@ VIEWER_PAGE = textwrap.dedent(
 
       function render() {
         if (count === 0) return;
+        hasImage = true;
         const token = ++loadToken;
         const index = current;
         const name = names[index] || ('Image ' + (index + 1));
@@ -1267,15 +1667,144 @@ VIEWER_PAGE = textwrap.dedent(
       function setSortPanelOpen(open) {
         sortPanel.hidden = !open;
         sortButton.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (open) setFilterPanelOpen(false);
+      }
+
+      function setFilterPanelOpen(open) {
+        filterPanel.hidden = !open;
+        filterButton.setAttribute('aria-expanded', open ? 'true' : 'false');
+        if (open) setSortPanelOpen(false);
+      }
+
+      function buildFilterControls(spec) {
+        const list = Array.isArray(spec) ? spec : [];
+        const signature = JSON.stringify(list);
+        if (signature === filterSignature) return;
+        filterSignature = signature;
+        filterSpec = list;
+        filterGroups.textContent = '';
+        filterButton.hidden = list.length === 0;
+        if (list.length === 0) {
+          setFilterPanelOpen(false);
+          return;
+        }
+        for (const category of list) {
+          if (
+            !category ||
+            typeof category.key !== 'string' ||
+            typeof category.label !== 'string' ||
+            !Array.isArray(category.values)
+          ) {
+            continue;
+          }
+          const group = document.createElement('details');
+          group.className = 'filter-group';
+          group.dataset.key = category.key;
+          group.addEventListener('toggle', () => {
+            group.dataset.touched = '1';
+          });
+          const summary = document.createElement('summary');
+          summary.dataset.label = category.label;
+          summary.textContent = category.label;
+          group.appendChild(summary);
+          const options = document.createElement('div');
+          options.className = 'filter-options';
+          for (const option of category.values) {
+            if (
+              !option ||
+              typeof option.value !== 'string' ||
+              typeof option.label !== 'string'
+            ) {
+              continue;
+            }
+            const row = document.createElement('label');
+            row.className = 'filter-option';
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.value = option.value;
+            box.addEventListener('change', requestFilter);
+            const text = document.createElement('span');
+            text.textContent = option.label;
+            row.appendChild(box);
+            row.appendChild(text);
+            options.appendChild(row);
+          }
+          group.appendChild(options);
+          filterGroups.appendChild(group);
+        }
+      }
+
+      function syncFilterControls() {
+        let active = 0;
+        for (const group of filterGroups.querySelectorAll('details.filter-group')) {
+          const key = group.dataset.key;
+          const wanted = filterSelection[key];
+          const picked = new Set(Array.isArray(wanted) ? wanted : []);
+          let selected = 0;
+          for (const box of group.querySelectorAll('input[type="checkbox"]')) {
+            const on = picked.has(box.value);
+            box.checked = on;
+            if (on) selected += 1;
+          }
+          const summary = group.querySelector('summary');
+          if (summary) {
+            const base = summary.dataset.label || summary.textContent;
+            summary.dataset.label = base;
+            summary.textContent = selected ? base + ' (' + selected + ')' : base;
+          }
+          if (selected && !group.dataset.touched) group.open = true;
+          active += selected;
+        }
+        filterButton.classList.toggle('is-active', active > 0);
+        filterStatus.textContent = 'Showing ' + count + ' of ' + totalCount;
+        filterClear.disabled = active === 0;
+      }
+
+      function readFilterSelection() {
+        const selection = {};
+        for (const group of filterGroups.querySelectorAll('details.filter-group')) {
+          const key = group.dataset.key;
+          const values = [];
+          for (const box of group.querySelectorAll('input[type="checkbox"]')) {
+            if (box.checked) values.push(box.value);
+          }
+          if (values.length) selection[key] = values;
+        }
+        return selection;
+      }
+
+      async function requestFilter() {
+        if (orderBusy || filterSpec.length === 0) return;
+        const selection = readFilterSelection();
+        const currentName = hasImage ? names[current] : undefined;
+        orderBusy = true;
+        filterClear.disabled = true;
+        try {
+          const data = await postJson('/api/filter', { selection });
+          if (data === null) return;
+          applyManifest(data, currentName);
+        } catch (error) {
+          showMessage('Could not apply the filter.');
+        } finally {
+          orderBusy = false;
+          syncFilterControls();
+        }
       }
 
       function readManifestState(data) {
         count = data.count;
+        totalCount = Number.isInteger(data.total_count) ? data.total_count : data.count;
         names = data.names;
         characters =
           Array.isArray(data.characters) && data.characters.length === data.count
             ? data.characters
             : [];
+        filterSelection =
+          data.filter_selection && typeof data.filter_selection === 'object'
+            ? data.filter_selection
+            : {};
+        buildFilterControls(data.filters);
+        syncFilterControls();
         if (data.sort && typeof data.sort.by === 'string') {
           sortState = { by: data.sort.by, reverse: !!data.sort.reverse };
         }
@@ -1291,7 +1820,7 @@ VIEWER_PAGE = textwrap.dedent(
         return (
           !!data &&
           Number.isInteger(data.count) &&
-          data.count >= 1 &&
+          data.count >= 0 &&
           Array.isArray(data.names) &&
           data.names.length === data.count
         );
@@ -1300,13 +1829,19 @@ VIEWER_PAGE = textwrap.dedent(
       function applyManifest(data, keepName) {
         if (!manifestValid(data)) throw new Error('Invalid image list');
         const previous = current;
+        const previousName = hasImage ? names[previous] : undefined;
         readManifestState(data);
         preloads.clear();
+        if (count === 0) {
+          current = 0;
+          showEmptyState();
+          return;
+        }
         let nextIndex = typeof keepName === 'string' ? names.indexOf(keepName) : -1;
         if (nextIndex < 0) nextIndex = 0;
         current = nextIndex;
         syncPosition();
-        if (nextIndex === previous) {
+        if (hasImage && nextIndex === previous && names[nextIndex] === previousName) {
           preloadNeighbors();
         } else {
           render();
@@ -1334,12 +1869,12 @@ VIEWER_PAGE = textwrap.dedent(
       }
 
       async function requestOrder(url, payload) {
-        if (orderBusy || count === 0) return;
+        if (orderBusy) return;
         orderBusy = true;
         sortSelect.disabled = true;
         reverseCheck.disabled = true;
         shuffleButton.disabled = true;
-        const currentName = names[current];
+        const currentName = hasImage ? names[current] : undefined;
         try {
           const data = await postJson(url, payload);
           if (data === null) return;
@@ -1357,6 +1892,17 @@ VIEWER_PAGE = textwrap.dedent(
 
       sortButton.addEventListener('click', () => {
         setSortPanelOpen(sortPanel.hidden);
+      });
+
+      filterButton.addEventListener('click', () => {
+        setFilterPanelOpen(filterPanel.hidden);
+      });
+
+      filterClear.addEventListener('click', () => {
+        for (const box of filterGroups.querySelectorAll('input[type="checkbox"]')) {
+          box.checked = false;
+        }
+        requestFilter();
       });
 
       sortSelect.addEventListener('change', () => {
@@ -1383,9 +1929,16 @@ VIEWER_PAGE = textwrap.dedent(
       });
 
       document.addEventListener('pointerdown', (event) => {
-        if (sortPanel.hidden) return;
-        if (sortPanel.contains(event.target) || sortButton.contains(event.target)) return;
-        setSortPanelOpen(false);
+        if (!sortPanel.hidden) {
+          if (!sortPanel.contains(event.target) && !sortButton.contains(event.target)) {
+            setSortPanelOpen(false);
+          }
+        }
+        if (!filterPanel.hidden) {
+          if (!filterPanel.contains(event.target) && !filterButton.contains(event.target)) {
+            setFilterPanelOpen(false);
+          }
+        }
       });
 
       function commitPosition() {
@@ -1452,9 +2005,14 @@ VIEWER_PAGE = textwrap.dedent(
       });
 
       document.addEventListener('keydown', (event) => {
-        if (event.key !== 'Escape' || sortPanel.hidden) return;
-        setSortPanelOpen(false);
-        sortButton.focus();
+        if (event.key !== 'Escape') return;
+        if (!sortPanel.hidden) {
+          setSortPanelOpen(false);
+          sortButton.focus();
+        } else if (!filterPanel.hidden) {
+          setFilterPanelOpen(false);
+          filterButton.focus();
+        }
       });
 
       function finishDrag(event, cancelled) {
@@ -1600,7 +2158,6 @@ VIEWER_PAGE = textwrap.dedent(
           }
           readManifestState(data);
           current = 0;
-          positionInput.disabled = false;
           syncPosition();
           render();
         } catch (error) {
@@ -1832,6 +2389,8 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             self._handle_sort()
         elif path == "/api/shuffle":
             self._handle_shuffle()
+        elif path == "/api/filter":
+            self._handle_filter()
         else:
             self._reject_request(HTTPStatus.NOT_FOUND, "Not found")
 
@@ -1917,6 +2476,40 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             return
         self._discard_request_body()
         self.server.app.shuffle()
+        self._send_manifest()
+
+    def _handle_filter(self) -> None:
+        body = self._read_api_body(MAX_FILTER_BODY_BYTES)
+        if body is None:
+            return
+        if not self._is_authenticated():
+            self._send_text(
+                HTTPStatus.UNAUTHORIZED,
+                "Authentication required\n",
+                {"Cache-Control": "no-store"},
+            )
+            return
+        try:
+            payload = json.loads(body.decode("utf-8")) if body else None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = None
+        selection = payload.get("selection") if isinstance(payload, dict) else None
+        if not isinstance(selection, dict):
+            self._send_text(
+                HTTPStatus.BAD_REQUEST,
+                "Invalid filter request\n",
+                {"Cache-Control": "no-store"},
+            )
+            return
+        try:
+            self.server.app.set_filter(selection)
+        except ValueError as exc:
+            self._send_text(
+                HTTPStatus.BAD_REQUEST,
+                f"{exc}\n",
+                {"Cache-Control": "no-store"},
+            )
+            return
         self._send_manifest()
 
     def _handle_index(self) -> None:
@@ -2243,6 +2836,8 @@ def main(argv: list[str] | None = None) -> int:
     pin_setup = ensure_web_pin(
         config, config_file, allow_save=config_can_be_saved
     )
+    filters_file = filter_config_path()
+    filters = load_filters(filters_file)
     app = ViewerApp(
         paths,
         pin_setup.pin,
@@ -2252,6 +2847,7 @@ def main(argv: list[str] | None = None) -> int:
         config_file=config_file,
         config=config,
         allow_config_save=config_can_be_saved,
+        filters=filters,
     )
 
     state_file = state_path()
@@ -2280,6 +2876,12 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     print(startup_message(result.port, pin_setup, config_file), flush=True)
+    if filters_file is not None:
+        print(
+            f"Filters: {len(filters)} categor{'y' if len(filters) == 1 else 'ies'} "
+            f"from {filters_file.name}",
+            flush=True,
+        )
     if not args.no_browser:
         try:
             webbrowser.open(f"http://127.0.0.1:{result.port}/")

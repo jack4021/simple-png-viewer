@@ -1,0 +1,33 @@
+# Example filters for the web viewer.
+#
+# Copy this file to filters.yaml (or filters.json) next to web_viewer.py and
+# fill in your own categories. filters.yaml, filters.yml, and filters.json are
+# ignored by git, so your categories stay local. Without a filters file (or
+# with no categories defined) the web viewer shows no Filter button.
+#
+# Each entry under "filters" is one category shown in the Filter panel. The
+# category id is the mapping key; it is only used to remember selections.
+#   chunk:  name of the PNG text chunk (tEXt/zTXt/iTXt) read from every image
+#   label:  name shown in the panel; defaults to the category id
+#   values: optional list of what can be selected:
+#     - omit it to offer every value found in the images for that chunk
+#     - a list of strings offers those exact values
+#     - a mapping of label: text offers the label when the chunk text
+#       contains that text (case-insensitive)
+#
+# Example (all commented out, so this file defines no filters):
+#
+# filters:
+#   color:
+#     label: Color
+#     chunk: color
+#   finish:
+#     label: Finish
+#     chunk: comment
+#     values:
+#       matte: matte finish
+#       glossy: glossy finish
+#   batch:
+#     label: Batch
+#     chunk: batch
+#     values: [batch-1, batch-2]

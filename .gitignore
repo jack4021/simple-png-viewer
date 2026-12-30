@@ -8,6 +8,11 @@ __pycache__/
 config.yaml
 config.yaml.tmp
 
+# Local web viewer filters (copy filters.example.yaml to filters.yaml)
+filters.yaml
+filters.yml
+filters.json
+
 # Saved web viewer port
 web_viewer.json
 web_viewer.json.tmp

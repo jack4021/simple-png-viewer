@@ -188,6 +188,47 @@ rejects such HTTPS attempts and logs them at most once per minute per device.
   value is shown as a small label in the top-left corner of the image. Images
   without that chunk, or with an unusable value, show no label.
 
+### Filters
+
+The web viewer can offer filter categories based on the PNG text chunks
+embedded in the images. Define them in `filters.yaml` (or `filters.json`) next
+to `web_viewer.py`; the viewer picks up the first of `filters.yaml`,
+`filters.yml`, or `filters.json` that exists. The committed
+`filters.example.yaml` has no categories and documents the format:
+
+```yaml
+filters:
+  color:                # category id (used to remember selections)
+    label: Color        # name shown in the Filter panel (defaults to the id)
+    chunk: color        # PNG text chunk read from each image
+  finish:
+    label: Finish
+    chunk: comment
+    values:             # label: text that must appear in the chunk
+      matte: matte finish
+      glossy: glossy finish
+  batch:
+    label: Batch
+    chunk: batch
+    values: [batch-1, batch-2]   # exact values only
+```
+
+Each category needs a `chunk`. Leave `values` out to offer every value found in
+the images for that chunk, list strings to offer exact values, or map display
+labels to text that must appear in the chunk value (case-insensitive). A
+malformed category is skipped with a warning on stderr; a missing or unreadable
+file just means no filters.
+
+When at least one category is defined, the page shows a **Filter** button next
+to **Sort**. Tick any number of values: values inside one category are combined
+with OR, categories with AND, and images missing the chunk never match. The
+position control and image list show only the matching images; sorting and
+shuffling apply to the whole list and the filter stays on. **Clear filters**
+returns to all images. The filter selection is kept for the running web viewer
+session only and is not written to `config.yaml`. `filters.yaml`, `filters.yml`,
+and `filters.json` are ignored by git, so local categories stay local; copy
+`filters.example.yaml` to start.
+
 ## Controls
 
 | Input              | Action                                                     |
@@ -255,11 +296,15 @@ settings can be added to the same file.
   `config.yaml`.
 - `config.yaml` — your local settings (created when you change a menu option
   or when the web viewer generates a PIN; not committed).
+- `filters.example.yaml` — example web viewer filter template to copy to
+  `filters.yaml` or `filters.json` (the example defines no categories).
+- `filters.yaml` / `filters.json` — your local web viewer filter categories
+  (not committed).
 - `web_viewer.json` — the saved port for the web viewer (created on first run;
   not committed).
 - `tests/` — headless unit and regression tests for configuration, file
   collection, sorting, image loading, metadata, viewer state, web login,
-  HTTP endpoints, and saved-port behavior.
+  HTTP endpoints, web filters, and saved-port behavior.
 - `LICENSE` — the MIT License.
 
 ## License
