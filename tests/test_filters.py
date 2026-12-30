@@ -623,6 +623,27 @@ class FilterHttpTests(FilterAppTestCase):
         ):
             self.assertIn(marker, body)
 
+    def test_image_urls_are_versioned_per_manifest(self) -> None:
+        # A filter/sort can put a different file behind the same /image/<n>
+        # index; versioning the URL forces the browser to load the new picture.
+        cookie = self.login()
+        status, _headers, body = self.request("GET", "/", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        self.assertIn(b"let listVersion = 0;", body)
+        self.assertIn(b"listVersion += 1;", body)
+        self.assertIn(b"'/image/' + index + '?v=' + listVersion", body)
+
+        status, _headers, data = self.request(
+            "GET", "/image/0?v=7", headers={"Cookie": cookie}
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(data, self.paths["a"].read_bytes())
+
+        status, _headers, _body = self.request(
+            "GET", "/image/9?v=7", headers={"Cookie": cookie}
+        )
+        self.assertEqual(status, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

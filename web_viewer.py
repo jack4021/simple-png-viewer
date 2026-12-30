@@ -1231,6 +1231,7 @@ VIEWER_PAGE = textwrap.dedent(
       let characters = [];
       let current = 0;
       let hasImage = false;
+      let listVersion = 0;
       let loadToken = 0;
       let drag = null;
       let lastTap = null;
@@ -1432,7 +1433,10 @@ VIEWER_PAGE = textwrap.dedent(
       }
 
       function imageUrl(index) {
-        return '/image/' + index;
+        // The version keeps /image/<index> URLs unique per image list: after a
+        // filter, sort, or shuffle the same index can point at a different
+        // file, and an unchanged URL would leave the old picture on screen.
+        return '/image/' + index + '?v=' + listVersion;
       }
 
       function showMessage(text) {
@@ -1792,6 +1796,7 @@ VIEWER_PAGE = textwrap.dedent(
       }
 
       function readManifestState(data) {
+        listVersion += 1;
         count = data.count;
         totalCount = Number.isInteger(data.total_count) ? data.total_count : data.count;
         names = data.names;
