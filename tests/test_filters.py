@@ -623,6 +623,18 @@ class FilterHttpTests(FilterAppTestCase):
         ):
             self.assertIn(marker, body)
 
+    def test_filter_panel_scrolls_as_one_area(self) -> None:
+        # Long value lists must scroll inside the panel; nested
+        # max-height boxes or squeezed grid rows clipped the bottom options.
+        cookie = self.login()
+        status, _headers, body = self.request("GET", "/", headers={"Cookie": cookie})
+        self.assertEqual(status, 200)
+        page = body.decode("utf-8")
+        self.assertIn("grid-auto-rows: max-content", page)
+        self.assertIn("overflow-y: auto; overscroll-behavior: contain", page)
+        self.assertIn("max-height: calc(100dvh - var(--bar-height)", page)
+        self.assertNotIn("max-height: 12rem", page)
+
     def test_image_urls_are_versioned_per_manifest(self) -> None:
         # A filter/sort can put a different file behind the same /image/<n>
         # index; versioning the URL forces the browser to load the new picture.

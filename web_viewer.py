@@ -1011,9 +1011,23 @@ VIEWER_PAGE = textwrap.dedent(
       padding: .85rem; border: 1px solid var(--border); border-radius: 12px;
       background: var(--panel); box-shadow: 0 16px 44px rgba(0, 0, 0, .5); text-align: left;
     }
-    .filter-panel { width: min(20rem, calc(100vw - 1rem)); }
-    .filter-status { color: var(--muted); font-size: .82rem; }
-    .filter-groups { display: grid; gap: .35rem; max-height: min(60vh, 26rem); overflow-y: auto; }
+    .filter-panel {
+      width: min(20rem, calc(100vw - 1rem));
+      display: flex; flex-direction: column; gap: .6rem;
+      max-height: calc(100dvh - var(--bar-height) - env(safe-area-inset-top, 0px) - 1.5rem);
+    }
+    .filter-status { flex: none; color: var(--muted); font-size: .82rem; }
+    /* One scroll area for the whole panel: nested scroll boxes clipped the
+       value lists and made the bottom of long categories hard to reach.
+       grid-auto-rows keeps each group at its natural height so the list
+       overflows and scrolls instead of squeezing groups (overflow: hidden
+       lets grid items shrink to zero otherwise). */
+    .filter-groups {
+      flex: 1 1 auto; min-height: 0; display: grid; gap: .35rem;
+      grid-auto-rows: max-content; align-content: start;
+      overflow-y: auto; overscroll-behavior: contain;
+    }
+    .filter-panel .sort-shuffle { flex: none; }
     .filter-group {
       border: 1px solid #3a3a3a; border-radius: 8px; background: #171717; overflow: hidden;
     }
@@ -1022,10 +1036,7 @@ VIEWER_PAGE = textwrap.dedent(
       user-select: none; -webkit-user-select: none;
     }
     .filter-group summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-    .filter-options {
-      display: grid; gap: .1rem; padding: 0 .65rem .55rem;
-      max-height: 12rem; overflow-y: auto;
-    }
+    .filter-options { display: grid; gap: .1rem; padding: 0 .65rem .55rem; }
     .filter-option {
       display: flex; align-items: center; gap: .5rem; padding: .2rem 0;
       color: #d8d8d8; font-size: .9rem; cursor: pointer;
