@@ -70,6 +70,8 @@ MAX_LOGIN_BODY_BYTES = 1024
 MAX_SORT_BODY_BYTES = 1024
 MAX_FILTER_BODY_BYTES = 8 * 1024
 MAX_DISCARD_BODY_BYTES = 64 * 1024
+LINGER_TIMEOUT_SECONDS = 0.5
+LINGER_POLL_SECONDS = 0.1
 SESSION_IDLE_TIMEOUT_SECONDS = 24 * 60 * 60
 MAX_SESSIONS = 128
 REQUEST_TIMEOUT_SECONDS = 30
@@ -770,11 +772,14 @@ class ViewerApp:
             if sort_by == "given":
                 self._all_paths = list(self._given_paths)
                 self.order = "given"
+                # Argument order has no reversed state; the page only sends
+                # reverse=false for given order, and the manifest must match.
+                self.reverse = False
             else:
                 self._all_paths = sort_images(self._all_paths, sort_by, reverse)
                 self.sort_by = sort_by
                 self.order = "sort"
-            self.reverse = bool(reverse)
+                self.reverse = bool(reverse)
             self._apply_filter_locked()
             if sort_by != "given":
                 self._save_sort_locked()
@@ -1252,6 +1257,8 @@ VIEWER_PAGE = textwrap.dedent(
       let order = 'sort';
       let sortState = { by: 'name', reverse: false };
       let orderBusy = false;
+      let pendingFilter = null;
+      let pendingOrder = null;
       let filterSpec = [];
       let filterSignature = '';
       let filterSelection = {};
@@ -1661,10 +1668,18 @@ VIEWER_PAGE = textwrap.dedent(
           element.textContent = option.label;
           sortSelect.appendChild(element);
         }
+        if (order === 'shuffled') {
+          // Shown as its own state so picking the saved criterion again fires
+          // a change event and restores the sorted order.
+          const element = document.createElement('option');
+          element.value = 'shuffled';
+          element.textContent = 'Shuffled';
+          sortSelect.appendChild(element);
+        }
       }
 
       function syncSortControls() {
-        const wanted = order === 'given' ? 'given' : sortState.by;
+        const wanted = order === 'given' ? 'given' : order === 'shuffled' ? 'shuffled' : sortState.by;
         let matched = false;
         for (const option of sortSelect.options) {
           if (option.value === wanted) {
@@ -1788,9 +1803,31 @@ VIEWER_PAGE = textwrap.dedent(
         return selection;
       }
 
-      async function requestFilter() {
-        if (orderBusy || filterSpec.length === 0) return;
-        const selection = readFilterSelection();
+      function drainRequests() {
+        if (orderBusy) return;
+        if (pendingFilter !== null) {
+          const selection = pendingFilter;
+          pendingFilter = null;
+          sendFilter(selection);
+        } else if (pendingOrder !== null) {
+          const request = pendingOrder;
+          pendingOrder = null;
+          sendOrder(request);
+        }
+      }
+
+      function requestFilter() {
+        if (filterSpec.length === 0) return;
+        pendingFilter = readFilterSelection();
+        drainRequests();
+      }
+
+      function requestOrder(url, payload) {
+        pendingOrder = { url, payload };
+        drainRequests();
+      }
+
+      async function sendFilter(selection) {
         const currentName = hasImage ? names[current] : undefined;
         orderBusy = true;
         filterClear.disabled = true;
@@ -1802,7 +1839,8 @@ VIEWER_PAGE = textwrap.dedent(
           showMessage('Could not apply the filter.');
         } finally {
           orderBusy = false;
-          syncFilterControls();
+          if (pendingFilter === null) syncFilterControls();
+          drainRequests();
         }
       }
 
@@ -1820,13 +1858,13 @@ VIEWER_PAGE = textwrap.dedent(
             ? data.filter_selection
             : {};
         buildFilterControls(data.filters);
-        syncFilterControls();
+        if (pendingFilter === null) syncFilterControls();
         if (data.sort && typeof data.sort.by === 'string') {
           sortState = { by: data.sort.by, reverse: !!data.sort.reverse };
         }
         order = typeof data.order === 'string' ? data.order : 'sort';
         if (Array.isArray(data.sort_options)) buildSortOptions(data.sort_options);
-        syncSortControls();
+        if (pendingOrder === null) syncSortControls();
         sortSelect.disabled = false;
         reverseCheck.disabled = false;
         shuffleButton.disabled = false;
@@ -1884,15 +1922,14 @@ VIEWER_PAGE = textwrap.dedent(
         return await response.json();
       }
 
-      async function requestOrder(url, payload) {
-        if (orderBusy) return;
+      async function sendOrder(request) {
         orderBusy = true;
         sortSelect.disabled = true;
         reverseCheck.disabled = true;
         shuffleButton.disabled = true;
         const currentName = hasImage ? names[current] : undefined;
         try {
-          const data = await postJson(url, payload);
+          const data = await postJson(request.url, request.payload);
           if (data === null) return;
           applyManifest(data, currentName);
         } catch (error) {
@@ -1903,6 +1940,7 @@ VIEWER_PAGE = textwrap.dedent(
           sortSelect.disabled = false;
           reverseCheck.disabled = false;
           shuffleButton.disabled = false;
+          drainRequests();
         }
       }
 
@@ -1923,7 +1961,7 @@ VIEWER_PAGE = textwrap.dedent(
 
       sortSelect.addEventListener('change', () => {
         const by = sortSelect.value;
-        if (!by) {
+        if (!by || by === 'shuffled') {
           syncSortControls();
           return;
         }
@@ -1936,7 +1974,7 @@ VIEWER_PAGE = textwrap.dedent(
 
       reverseCheck.addEventListener('change', () => {
         let by = sortSelect.value;
-        if (!by || by === 'given') by = sortState.by;
+        if (!by || by === 'given' || by === 'shuffled') by = sortState.by;
         requestOrder('/api/sort', { by: by, reverse: reverseCheck.checked });
       });
 
@@ -2214,6 +2252,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             message + "\n",
             {"Connection": "close", "Cache-Control": "no-store"},
         )
+        self._linger_after_close()
         return False
 
     def parse_request(self) -> bool:
@@ -2325,31 +2364,73 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             len(origins) == 1 and origin_is_allowed(origins[0])
         )
 
-    def _discard_request_body(self) -> None:
-        """Drain a small request body so closing doesn't reset the response."""
+    def _discard_request_body(self) -> bool:
+        """Drain a small request body so closing doesn't reset the response.
+
+        Returns False when the body could not be fully drained (no single
+        numeric Content-Length, or larger than MAX_DISCARD_BODY_BYTES); the
+        caller should then use _linger_after_close() instead of closing with
+        unread bytes still queued.
+        """
         raw_lengths = self.headers.get_all("Content-Length") or []
+        if not raw_lengths:
+            return True
         if len(raw_lengths) != 1:
-            return
+            return False
         raw_length = raw_lengths[0].strip()
         if not raw_length.isascii() or not raw_length.isdigit():
-            return
+            return False
         remaining = int(raw_length)
         if remaining > MAX_DISCARD_BODY_BYTES:
-            return
+            return False
         while remaining > 0:
             chunk = self.rfile.read(min(64 * 1024, remaining))
             if not chunk:
                 break
             remaining -= len(chunk)
+        return remaining == 0
+
+    def _linger_after_close(self) -> None:
+        """Finish a closing response without resetting the connection.
+
+        Closing a socket that still has unread request bytes makes Windows
+        send RST instead of FIN, which can discard the error response the
+        client has not read yet. Half-close our write side so the response is
+        delivered, then briefly read and discard whatever is still in flight.
+        """
+        try:
+            self.wfile.flush()
+        except OSError:
+            pass
+        try:
+            self.connection.shutdown(socket.SHUT_WR)
+        except OSError:
+            return
+        deadline = time.monotonic() + LINGER_TIMEOUT_SECONDS
+        try:
+            self.connection.settimeout(LINGER_POLL_SECONDS)
+        except OSError:
+            return
+        while time.monotonic() < deadline:
+            try:
+                chunk = self.connection.recv(64 * 1024)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
 
     def _reject_request(self, status: int, message: str) -> None:
-        self._discard_request_body()
+        drained = self._discard_request_body()
         self.close_connection = True
         self._send_text(
             status,
             message + "\n",
             {"Connection": "close", "Cache-Control": "no-store"},
         )
+        if not drained:
+            self._linger_after_close()
 
     def _is_authenticated(self) -> bool:
         return self.server.app.is_authenticated(self._session_token())
@@ -2427,13 +2508,15 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             if raw_length.isascii() and raw_length.isdigit():
                 length = int(raw_length)
         if length < 0 or length > limit:
-            self._discard_request_body()
+            drained = self._discard_request_body()
             self.close_connection = True
             self._send_text(
                 HTTPStatus.BAD_REQUEST,
                 "Invalid request\n",
                 {"Cache-Control": "no-store", "Connection": "close"},
             )
+            if not drained:
+                self._linger_after_close()
             return None
         body = self.rfile.read(length) if length else b""
         if len(body) != length:
@@ -2548,7 +2631,7 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
             if raw_length.isascii() and raw_length.isdigit():
                 length = int(raw_length)
         if length < 0 or length > MAX_LOGIN_BODY_BYTES:
-            self._discard_request_body()
+            drained = self._discard_request_body()
             self.close_connection = True
             self._send_bytes(
                 HTTPStatus.BAD_REQUEST,
@@ -2556,6 +2639,8 @@ class ViewerRequestHandler(BaseHTTPRequestHandler):
                 "text/html; charset=utf-8",
                 {"Cache-Control": "no-store", "Connection": "close"},
             )
+            if not drained:
+                self._linger_after_close()
             return
 
         body = self.rfile.read(length) if length else b""

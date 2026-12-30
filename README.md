@@ -165,8 +165,9 @@ rejects such HTTPS attempts and logs them at most once per minute per device.
   offered to return to the argument order.
 - **Shuffle** reorders the list randomly for the running web viewer session
   only. It is not saved to `config.yaml` and does not affect the desktop
-  viewer; choosing a sort option or restarting the web viewer restores the
-  saved order. The image on screen stays put when the order changes.
+  viewer; while shuffled, the **Sort by** list shows **Shuffled**, and
+  choosing any sort option (or restarting the web viewer) restores the sorted
+  order. The image on screen stays put when the order changes.
 - Tap or click the number in the top-center `x of N` control, type an image
   number, and press `Enter` (or leave the field) to jump there. `Escape` cancels
   the edit. Out-of-range numbers are clamped to the first or last image.
@@ -252,7 +253,9 @@ The window title shows the current file name and its position in the folder.
 Settings live in `config.yaml` next to `viewer.py`. Changing an option in the
 viewer (such as the sort order, **Reverse order**, **Show metadata**, the
 slideshow **Speed**, or **Shuffle**) updates that file, and the saved choices
-are used on the next start. If the file is missing, the defaults are used.
+are used on the next start. If the file is missing, the defaults are used. If
+it exists but cannot be read or parsed, the viewer runs with defaults and
+leaves the file untouched instead of overwriting it.
 
 `config.yaml` is ignored by git. To start from an example, copy the committed
 template:

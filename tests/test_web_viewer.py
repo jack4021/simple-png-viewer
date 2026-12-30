@@ -374,6 +374,54 @@ class AuthenticationTests(ServerTestCase):
         self.assertEqual(status, 400)
         self.assertEqual(headers.get("Connection"), "close")
 
+    def test_malformed_content_length_error_survives_a_late_body(self) -> None:
+        # A body arriving after the headers must not turn the 400 into a
+        # connection reset when the server closes the socket.
+        self.start_server()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                (
+                    "POST /login HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.port}\r\n"
+                    "Content-Type: application/x-www-form-urlencoded\r\n"
+                    "Content-Length: 1_0\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+            )
+            time.sleep(0.05)
+            sock.sendall(b"pin=246810")
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        response = b"".join(chunks)
+        self.assertTrue(response.startswith(b"HTTP/1.1 400"), response[:80])
+
+    def test_oversized_login_body_keeps_the_error_response_readable(self) -> None:
+        self.start_server()
+        body = b"pin=246810&pad=" + b"x" * (70 * 1024)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(
+                (
+                    "POST /login HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.port}\r\n"
+                    "Content-Type: application/x-www-form-urlencoded\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("ascii")
+                + body
+            )
+            chunks = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+        response = b"".join(chunks)
+        self.assertTrue(response.startswith(b"HTTP/1.1 400"), response[:80])
+
     def test_unknown_post_closes_connection_with_body(self) -> None:
         self.start_server()
         status, headers, _body = self.request(
@@ -759,6 +807,17 @@ class OrderingTests(ServerTestCase):
         with self.assertRaises(ValueError):
             app.set_sort("given", False)
 
+    def test_given_order_ignores_reverse(self) -> None:
+        paths = self.make_sized_paths()
+        app = ViewerApp(paths, self.PIN, initial_sorted=False)
+
+        app.set_sort("given", True)
+
+        manifest = json.loads(app.manifest)
+        self.assertEqual(manifest["order"], "given")
+        self.assertEqual(manifest["sort"], {"by": "name", "reverse": False})
+        self.assertEqual(manifest["names"], ["b.png", "a.png", "c.png"])
+
     def test_viewer_page_has_sort_controls(self) -> None:
         self.start_server()
         _status, _headers, cookie = self.login()
@@ -774,6 +833,10 @@ class OrderingTests(ServerTestCase):
             b"function applyManifest",
             b"/api/sort",
             b"/api/shuffle",
+            b"element.textContent = 'Shuffled'",
+            b"let pendingFilter = null;",
+            b"let pendingOrder = null;",
+            b"function drainRequests()",
         ):
             self.assertIn(marker, body)
 

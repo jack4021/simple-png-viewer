@@ -181,7 +181,23 @@ class SettingsCallbackTests(unittest.TestCase):
         viewer = PngViewer.__new__(PngViewer)
         viewer.config = default_config()
         viewer.config_file = Path("unused-config.yaml")
+        viewer.allow_config_save = True
         return viewer
+
+    def test_unwritable_config_is_not_overwritten_by_menu_changes(self) -> None:
+        viewer = self.make_viewer()
+        viewer.allow_config_save = False
+        viewer.show_metadata_var = FakeVariable(False)
+        viewer.show_metadata = False
+        viewer._render = Mock()
+
+        with patch("viewer.save_config") as save:
+            viewer.toggle_metadata()
+
+        self.assertTrue(viewer.show_metadata)
+        self.assertTrue(viewer.config["view"]["metadata"])
+        save.assert_not_called()
+        viewer._render.assert_called_once_with()
 
     def test_metadata_toggle_persists_and_rerenders(self) -> None:
         viewer = self.make_viewer()

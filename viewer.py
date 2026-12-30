@@ -458,6 +458,9 @@ def load_png_with_metadata(path: Path) -> tuple[Image.Image, list[tuple[str, str
                 alpha_lut[transparent_gray] = 0
                 alpha = opened.convert("I").point(alpha_lut, "L")
                 image.putalpha(alpha)
+                # Tk's PhotoImage drops the alpha of an LA image; RGBA is the
+                # mode the rest of the viewer uses for transparent PNGs.
+                image = image.convert("RGBA")
             return ImageOps.exif_transpose(image), embedded
         has_alpha = opened.mode in ("RGBA", "LA", "PA") or "transparency" in opened.info
         image = ImageOps.exif_transpose(opened)
@@ -522,6 +525,7 @@ class PngViewer:
         config_file: Path | None = None,
         start_slideshow: bool = False,
         initial_sort_applied: bool = True,
+        allow_config_save: bool = True,
     ) -> None:
         self.root = root
         self.paths = paths
@@ -533,6 +537,8 @@ class PngViewer:
         self._canvas_size = (0, 0)
         self.config = config if config is not None else default_config()
         self.config_file = config_file if config_file is not None else config_path()
+        self.allow_config_save = allow_config_save
+        self.sort_applied = initial_sort_applied
         sort = self.config.get("sort")
         if not isinstance(sort, dict):
             sort = default_config()["sort"]
@@ -704,6 +710,11 @@ class PngViewer:
         menubar.add_cascade(label="Slideshow", menu=self.slideshow_menu)
         self.root.configure(menu=menubar)
 
+    def _save_config(self) -> None:
+        """Write menu changes back unless the config file could not be read."""
+        if self.allow_config_save:
+            save_config(self.config_file, self.config)
+
     def _on_sort_changed(self) -> None:
         selected_sort_by = self.sort_var.get()
         # Explicit file lists start in argument order with no radio selection.
@@ -711,7 +722,8 @@ class PngViewer:
         sort_by = selected_sort_by or self.sort_by
         reverse = bool(self.reverse_var.get())
         if (
-            selected_sort_by
+            self.sort_applied
+            and selected_sort_by
             and sort_by == self.sort_by
             and reverse == self.reverse_order
         ):
@@ -722,6 +734,7 @@ class PngViewer:
         self.index = self.paths.index(current)
         self.sort_by = sort_by
         self.reverse_order = reverse
+        self.sort_applied = True
         self.sort_var.set(sort_by)
         sort = self.config.get("sort")
         if not isinstance(sort, dict):
@@ -729,7 +742,7 @@ class PngViewer:
             self.config["sort"] = sort
         sort["by"] = sort_by
         sort["reverse"] = reverse
-        save_config(self.config_file, self.config)
+        self._save_config()
         self._shuffle_remaining = []
         self._update_title()
 
@@ -845,7 +858,7 @@ class PngViewer:
             view = {}
             self.config["view"] = view
         view["metadata"] = show
-        save_config(self.config_file, self.config)
+        self._save_config()
         self._render()
 
     def _update_title(self) -> None:
@@ -936,7 +949,7 @@ class PngViewer:
             slideshow = {}
             self.config["slideshow"] = slideshow
         slideshow["shuffle"] = shuffle
-        save_config(self.config_file, self.config)
+        self._save_config()
 
     def _on_slideshow_speed_changed(self) -> None:
         interval = float(self.slideshow_interval_var.get())
@@ -952,7 +965,7 @@ class PngViewer:
             slideshow = {}
             self.config["slideshow"] = slideshow
         slideshow["interval"] = int(interval) if interval.is_integer() else interval
-        save_config(self.config_file, self.config)
+        self._save_config()
         if self.slideshow_playing:
             # Apply the new speed to the current image right away.
             self._schedule_slideshow()
@@ -1185,7 +1198,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     config_file = config_path()
-    config = load_config(config_file)
+    config, config_can_be_saved = load_config_with_status(config_file)
     sort_by = config["sort"]["by"]
     reverse = config["sort"]["reverse"]
 
@@ -1220,6 +1233,7 @@ def main(argv: list[str] | None = None) -> int:
         config_file,
         start_slideshow=args.slideshow,
         initial_sort_applied=len(input_paths) == 1,
+        allow_config_save=config_can_be_saved,
     )
     root.mainloop()
     return 0

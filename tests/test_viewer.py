@@ -39,7 +39,10 @@ class ConfigTests(unittest.TestCase):
 
 class SortMenuTests(unittest.TestCase):
     def make_viewer(
-        self, selected_sort: str = "", reverse: bool = False
+        self,
+        selected_sort: str = "",
+        reverse: bool = False,
+        sort_applied: bool = False,
     ) -> PngViewer:
         # Exercise the callback without creating a Tk window.
         viewer = PngViewer.__new__(PngViewer)
@@ -47,6 +50,8 @@ class SortMenuTests(unittest.TestCase):
         viewer.reverse_var = FakeVariable(reverse)
         viewer.sort_by = "name"
         viewer.reverse_order = False
+        viewer.sort_applied = sort_applied
+        viewer.allow_config_save = True
         viewer.paths = [Path("b.png"), Path("a.png")]
         viewer.index = 0
         viewer.config = default_config()
@@ -66,6 +71,28 @@ class SortMenuTests(unittest.TestCase):
         self.assertEqual(viewer.sort_var.get(), "name")
         self.assertEqual(viewer._shuffle_remaining, [])
         save.assert_called_once_with(viewer.config_file, viewer.config)
+
+    def test_saved_criterion_sorts_argument_ordered_paths(self) -> None:
+        # Explicit file lists start in argument order, so picking the sort
+        # criterion already saved in config.yaml must still sort the list.
+        viewer = self.make_viewer(selected_sort="name")
+
+        with patch("viewer.save_config") as save:
+            viewer._on_sort_changed()
+
+        self.assertEqual([path.name for path in viewer.paths], ["a.png", "b.png"])
+        self.assertEqual(viewer.index, 1)
+        self.assertTrue(viewer.sort_applied)
+        save.assert_called_once_with(viewer.config_file, viewer.config)
+
+    def test_repeating_the_applied_sort_is_a_no_op(self) -> None:
+        viewer = self.make_viewer(selected_sort="name", sort_applied=True)
+
+        with patch("viewer.save_config") as save:
+            viewer._on_sort_changed()
+
+        self.assertEqual([path.name for path in viewer.paths], ["b.png", "a.png"])
+        save.assert_not_called()
 
     def test_reverse_can_be_selected_before_a_sort_option(self) -> None:
         viewer = self.make_viewer(reverse=True)
@@ -115,13 +142,14 @@ class ImageLoadingTests(unittest.TestCase):
             image, _embedded = load_png_with_metadata(path)
             self.addCleanup(image.close)
 
-            self.assertEqual(image.mode, "LA")
+            # RGBA, not LA: Tk's PhotoImage drops the alpha of an LA image.
+            self.assertEqual(image.mode, "RGBA")
             self.assertEqual(
-                [image.getpixel((x, 0))[1] for x in range(3)],
+                [image.getpixel((x, 0))[3] for x in range(3)],
                 [255, 0, 255],
             )
-            self.assertEqual(image.getpixel((0, 0)), (0, 255))
-            self.assertEqual(image.getpixel((2, 0)), (255, 255))
+            self.assertEqual(image.getpixel((0, 0)), (0, 0, 0, 255))
+            self.assertEqual(image.getpixel((2, 0)), (255, 255, 255, 255))
 
 
 if __name__ == "__main__":
